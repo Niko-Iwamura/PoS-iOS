@@ -1,0 +1,2482 @@
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/README-C.md b/README-C.md
+--- a/README-C.md	2026-12-03 13:46:04.000000000 +0000
++++ b/README-C.md	2026-12-03 16:00:45.764421992 +0000
+@@ -1,6 +1,6 @@
+ # EPSP Linux Client — C edition with GTK3 GUI (`c/`)
+ 
+-**v1.1.9 ready-to-deploy build (2026-12-03)** — ships prebuilt linux-x86_64
++**v1.2.1 ready-to-deploy build (2026-12-03)** — ships prebuilt linux-x86_64
+ binaries plus everything they need at runtime (map, areas CSV, chimes,
+ voice clips); if your glibc is older than 2.38, `make` rebuilds from the
+ included sources in seconds.
+@@ -43,6 +43,40 @@
+ 接続先 buttons in the top bar, and the same status-bar items (接続総数 /
+ 自ピアとの接続数 / ポート / 鍵の状態) at the bottom.
+ 
++## What's new in v1.2.1
++
++* **Round 10 — the Manus v1.2.0 audit, resolved the Windows way**
++  (details in `docs/FIXES-1.2.1.md`): every finding of the independent
++  safety audit was fixed with the Windows reference as the arbiter.
++* **Automatic reconnect** — an unexpected child exit (crash, OOM,
++  external signal) is no longer silent: the GUI restarts the client
++  every 10 s like the Windows MaintainTimer, shows 再接続中…（自動）
++  in the status bar, and never confuses that with a user disconnect.
++* **Accelerated peer replacement** — Windows re-runs Maintain after
++  just 60 s whenever Connections < 2; the Linux client now does the
++  same instead of waiting for the next ~10 min server echo.
++* **Bounded alert paths** — the JSON event stream and the relay writes
++  moved to bounded queues with dedicated writer threads: a stalled
++  GUI or a peer that never reads can no longer block the network
++  reader.  Overflow is counted and surfaced as a visible
++  イベント破棄 notice instead of silently blocking.
++* **Stale EEW banner** — after a child loss the banner switches to a
++  muted slate style with an explicit （接続切れ・最後の情報） suffix
++  instead of silently looking active forever.
++* **HUP/EOF drain + parser reset** — the child's final events are
++  delivered before the session closes, and a partial line never
++  spills into the next session.
++* **Slowloris-proof peers** — an incomplete EPSP line must complete
++  within 60 s of its first byte or the connection is dropped.
++* **Strict 555 areas** — signed 地震感知情報 with malformed area
++  fields (`901junk`, `-1`, …) are rejected like the Windows Aggregator
++  (AreaPositions gate) instead of fabricating an area via atoi().
++* **English toasts** — 弱/強 intensity notation no longer leaks into
++  English desktop notifications (5- / 5+).
++* **90 s join watchdog** — a server that dribbles the join sequence
++  is abandoned after 90 s (Windows processTimeoutCount), not after
++  the sum of every per-step timeout.
++
+ ## What's new in v1.2.0
+ 
+ * **Round 9 — the Windows notification model** (details in
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/VERSION b/VERSION
+--- a/VERSION	2026-12-03 13:46:04.000000000 +0000
++++ b/VERSION	2026-12-03 16:00:37.907388662 +0000
+@@ -1 +1 @@
+-1.2.0
++1.2.1
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/docs/FIXES-1.2.1.md b/docs/FIXES-1.2.1.md
+--- a/docs/FIXES-1.2.1.md	1970-01-01 00:00:00.000000000 +0000
++++ b/docs/FIXES-1.2.1.md	2026-12-03 16:01:36.321737985 +0000
+@@ -0,0 +1,325 @@
++# FIXES v1.2.1 — round 10: the Manus audit, resolved the Windows way
++
++Date: 2026-12-03
++Baseline: v1.2.0 (round 9, the Windows notification model).
++Input: `P2PQuake Linux Variant v1.2 (1).0` — the independent
++safety-critical audit of v1.2.0 by Manus AI (commit `5a95368`),
++13 findings (R1–R13) plus EPSP-conformance notes.
++Scope: **"Make as is Windows version."** — every finding was resolved
++with the Windows reference (`p2pquake.7z` v0.35.11 binary +
++`epsp-peer-cs` source at v0.35.11/v0.35.13) as the arbiter.  Where
++Windows defines a behavior, Windows wins.  Where Windows is silent
++(process-model, operational safety), the fix reproduces the *net user
++experience* of the Windows client, and the difference is documented as
++a platform policy, exactly as the audit itself recommends
++("Behaviors that require explicit Windows-parity decisions").
++
++Reference chain: `p2pquake.7z` == `Client/` (epsp-peer-cs) ==
++`work/epspcs` — same sources, cross-checked again this round.
++
++---
++
++## 0. Summary
++
++| Audit # | Severity (Manus) | Resolution | Windows evidence |
++|---|---|---|---|
++| R1 no auto-restart after child exit | High | **Fixed** — GUI restarts the child every **10 s** while `want_run`, visible status, retry counter | `MaintainTimer.Tick`: DisconnectedState → `RequireConnect` **every 10 s tick** |
++| R2 peer replacement waits for echo | High | **Fixed** — dedicated watchdog: joined + `peers < 2` + 60 s since last attempt → its own 115/235 session | `MaintainTimer`: `echoIntervalThresholdIfLackOfConnection = 6` (60 s) while `Connections < 2` |
++| R3 blocking GUI JSON pipe | High | **Fixed** — bounded event queue (1024 / 8 MB) + writer thread; overflow drops the NEW event, counts it, emits a visible `"type":"overflow"` notice on recovery | Windows is one process (no pipe); its network layer never blocks on the UI — the split-process port now matches that in effect |
++| R4 synchronous relay delays local processing | High (bounded to Med) | **Fixed** — per-peer bounded FIFO + writer thread; relay enqueues and returns; slow peer dropped at overflow; dedupe→relay→verify order unchanged | Windows relays on async sockets — its reader is never blocked behind a peer write either |
++| R5 EEW banner never expires | High | **Fixed** — child loss marks the banner stale: own CSS class (`eew-banner-stale`, slate/amber) + explicit `（接続切れ・最後の情報）` suffix; a new LIVE EEW clears it | Windows has no persistent banner (event-log model); a banner that outlives its session is a Linux-only hazard, now visibly marked |
++| R6 HUP drops pending events / stale parser | High | **Fixed** — HUP/ERR drains the pipe first, then discards the incomplete final line and resets the accumulator; a new session starts on a clean parser | No Windows analog (no pipe); the fix restores the invariant the single-process Windows client has by construction |
++| R7 tsunami 解除 chime | High (UX) | **No change — already Windows parity** (round-9 decision, `SoundPlayer.cs` has no `IsCancelled` branch); cancellation is visibly distinct in log/toast/history; only the sound is shared, exactly like Windows | `SoundPlayer.MediatorContext_OnTsunami` — no `IsCancelled` branch |
++| R8 slowloris exhausts peer slots | High | **Fixed** — 60 s inter-line deadline from the first byte of a still-incomplete line (`EPSP_LINE_DEADLINE_S`, 0 = off); idle conns keep the full caller timeout (quiet-peer behavior preserved) | No Windows analog (async reads); a bounded time-to-CRLF is the availability fix the audit asked for |
++| R9 audio failure silent | Medium | Deferred (accepted): audio-health indicator is a UX enhancement with no Windows counterpart; the playback path already logs failures.  Noted as round-11 candidate | — |
++| R10 555 area `atoi()` | Medium | **Fixed** — strict parse: the area field must be 1–3 ASCII digits (1–999); anything else is dropped like an unverified 555 (never reaches UI/log/eval; relay already happened) | `Aggregator.AddUserquake`: `if (!AreaPositions.Items.ContainsKey(areaCode)) return;` — and our `k_area_pos` *is* that 138-entry table |
++| R11 EN toasts show 弱/強 | Medium | **Fixed** — toast title and 震度速報 body now use `scale_disp(g_lang, …)` (5- / 5+ in EN), like every other EN surface | No Windows analog (JP-only); fixed per our own EN display rules |
++| R12 all-channels-disabled silent | Medium | Deferred (accepted): deliberate user configuration; round-9 matrix already shows the state.  Round-11 candidate for a one-time confirmation | — |
++| R13 visual QA not automated | Low-Med | Partially: round 9/10 screenshot probes ship in-tree (`tests/probe_round9_shot.c` pattern, `tests/probe_round10_shot.c`); widget-state assertions are in the units | — |
++
++EPSP-conformance notes from the audit, re-checked this round:
++
++* **211 version check** — Windows does not check the server's version at
++  all (`NotifyProtocolVersionState.cs`: "TODO: サーバのプロトコル
++  バージョンチェックしてない"), so our permissive `proto_version_num()`
++  is already *stricter* than the reference.  **No change** (parity).
++* **615/635 relay** — our `handle_data` relays every code before local
++  processing, so received investigation messages are relayed as the
++  spec requires; covered by the reserved-code tests.  **No change**.
++* **128/248 graceful close** — the normal close path already sends
++  119/238→239 and tolerates 293/299; unchanged this round.
++* **IPv6 admission** — unchanged this round (the AF_INET6 branch never
++  matches on the IPv4-only directory list); noted for round 11.
++
++All changes are covered by new round-10 regression units
++(`tests/unit_round10_client.c`, `tests/unit_round10_gui.c`,
++`tests/round10_regress.sh` — now part of `tests/run_tests.sh`);
++the full suite passes end-to-end under ASan/UBSan, including a
++hermetic fake-network check of R2 and a 22 s live-network run.
++
++---
++
++## 1. R1 — automatic reconnect (Windows MaintainTimer)
++
++**Windows.** `Client/App/MaintainTimer.cs` ticks every
++`maintainInterval = 10000` ms.  While the state is Disconnected it
++fires `RequireConnect` **on every tick** — the Windows client reconnects
++by itself, forever; the user is never asked to notice.  (Retryable
++failures also re-trigger Connect/Maintain; `isStopped` + retry > 2
++drops to DisconnectedState, which the next tick retries anyway.)
++
++**v1.2.0.** When the child process hit HUP/ERR/EOF the GUI marked it
++stopped and removed the watch.  Nothing restarted it — an open window
++kept looking like a live alert receiver indefinitely.
++
++**v1.2.1.** The GUI distinguishes a *user* disconnect from an
++*unexpected* exit:
++
++* `st.want_run` — set by 接続 / the toggle / launch auto-connect,
++  cleared by 切断 and at window destroy.  This is the user's intent,
++  the only thing that can opt out of restarts.
++* On an unexpected exit (`want_run` still true) the watch callback
++  drains (R6), marks the banner stale (R5), logs
++  `10 秒後にクライアントを再起動します (n 回目)` and schedules
++  `restart_timer_cb` at **10 s** (`g_timeout_add_seconds`), exactly the
++  Windows tick.  A failed `cli_start()` (missing binary) keeps the
++  timer alive; `want_run` cleared stops it for good.
++* The status bar shows `再接続中…（自動）` while a restart is pending —
++  the Windows `Client_StateChanged` model (`未接続 / 切断中... /
++  接続中... / 接続済み`) extended with one honest state.
++
++**Tests.** `unit_round10_gui.c` R1: user disconnect → no timer;
++unexpected exit → timer scheduled; failed restart keeps retrying;
++mid-retry opt-out stops it.  The knob defaults match Windows exactly.
++
++## 2. R2 — accelerated peer replacement (echoIntervalThresholdIfLackOfConnection)
++
++**Windows.** `MaintainTimer.Tick`: while Connected, `RequireMaintain`
++(whose state machine includes `RequirePeerDataState` → the 115 request)
++fires when `echoElapsedCount > 60` (600 s, the server echo) **or after
++just 6 ticks whenever `Connections < 2`**.
++
++**v1.2.0.** The 115 growth lived only inside the ~10 min echo handler,
++so a peer die-off could leave the client without a peer path for
++minutes — during an earthquake, exactly when it matters.
++
++**v1.2.1.** The growth block was extracted verbatim into
++`grow_peers(cs, c)`; `echo()` calls it as before, and a new
++`lowconn_thread` runs the *same* code on the *same* clock:
++
++```
++while joined and peers_count < EPSP_LOWCONN_MIN (default 2):
++    if now - last_grow >= EPSP_LOWCONN_THRESH_S (default 60):
++        open a short server session (connect + greeting),
++        grow_peers()          # 115 → 235 → dial → 155
++        close politely (119/239)
++```
++
++`last_grow` is updated inside `grow_peers()` under `srvop_mx`, so the
++echo path and the watchdog share one rate-limit clock.  EPSP liveness
++(611/631 10–30 s) and the echo cadence are untouched, as the audit
++required.  Test knobs: `EPSP_LOWCONN_TICK_S` (default 10),
++`EPSP_LOWCONN_THRESH_S` (60), `EPSP_LOWCONN_MIN` (2).
++
++**Tests.** Hermetic fake-network run (zero-peer join, tick 1 s /
++threshold 3 s): 6× `115` in 16 s (join + watchdog), every session
++closed politely (6× `119`), the client logs `low-connection watchdog`,
++and the join watchdog stays quiet on the healthy join.
++
++## 3. R3 — bounded JSON event queue (the GUI pipe)
++
++**v1.2.0.** `emit_jsonf()` wrote the GUI pipe synchronously on
++whatever thread emitted the event (a peer reader, mid-`handle_data`),
++and even did `fdopen(dup())`/`fclose` per event.  A burst of 551s
++against a stalled GTK loop filled the 64 KB pipe and blocked the
++network reader.
++
++**v1.2.1.** A dedicated writer thread (`jsonq_start()` in `run()`)
++owns both sinks (the `--json-fd` stream and the log-file mirror):
++
++* `emit_jsonf()` enqueues onto a bounded FIFO — `JSONQ_CAP` 1024
++  lines / 8 MB.  A full queue **drops the new event** and counts it
++  (the audit's "explicit degraded mode … rather than silently
++  blocking").
++* The writer writes with `pipe_write_nb()`: the fd is O_NONBLOCK and a
++  stall aborts a line after ~500 ms (2×250 ms poll) — a dead GUI can
++  never block the drain; during shutdown one failed write bulk-drops
++  the rest so `leave()` stays bounded.
++* Once the queue drains, the writer emits
++  `{"type":"overflow","dropped":N}` — the GUI logs
++  `クライアントの処理が追いつかず N 件のイベントを破棄しました（GUI が遅延しています）`.
++* Without a writer (unit probes that call handlers directly on a
++  hand-built `client_t`), the old synchronous path is kept — the tests
++  of rounds 5–9 still run unmodified.
++
++The wire format, the `ts`/`protocol_ts` stamps and the log-file mirror
++are unchanged.
++
++**Tests.** `unit_round10_client.c` R3: 3000-event flood into an
++unread pipe → drops counted, drain → `"type":"overflow"` with a
++plausible `dropped` count, clean stop/join.
++
++## 4. R4 — non-blocking relay (per-peer writer queues)
++
++**Windows.** `CRLFSocket`/`Peer` write asynchronously — the reader
++never waits behind a peer's TCP window.  Our `conn_send()` had a 10 s
++POLLOUT deadline per stuck peer (so the audit's "unbounded" was really
++"≤ 10 s × peers"), but the delay sat **before** local verify/display,
++and the EPSP order (dedupe → relay → verify) made the local warning
++wait for the slowest relay — that ordering is spec-mandated, so the
++fix had to make the *relay write* non-blocking, not reorder.
++
++**v1.2.1.** Every admitted peer gets a writer thread
++(`conn_writer_thread`) and a bounded FIFO (`WQ_CAP` 256 frames /
++4 MB).  `relay()` calls the new `conn_send_async()` — it builds the
++identical wire frame (`build_frame()` is shared with `conn_send()`,
++so the two paths can never diverge) and enqueues.  At overflow the
++peer is declared dead and its queue drained; further enqueues fail
++fast.  Per-peer FIFO order and the dedupe→relay→verify order are
++untouched; server connections (join/echo/handshake) keep the
++synchronous `conn_send()`.
++
++**Tests.** `unit_round10_client.c` R4: a congested socketpair
++(SNDBUF 2048, never read): the FIFO fills past the cap, the peer is
++dropped, further enqueues return false in <100 ms, teardown joins the
++writer cleanly (ASan/UBSan clean).
++
++## 5. R5 — the stale EEW banner
++
++**v1.2.0.** The banner is driven from `eews[0].live` (the round-7 R7-4
++fix: only live events raise it).  On child loss nothing cleared or
++marked it — an active-looking red banner could sit there forever while
++nothing new could arrive.
++
++**v1.2.1.** On any child loss (unexpected *or* user stop — either way
++no updates can arrive) `st.eew_stale` is set:
++
++* CSS class `eew-banner-stale` — muted slate `#37474f` with amber
++  `#ffd54f` text, clearly not an active alert (verified by pixel
++  check: red `#b71c1c` count drops to 0).
++* The text gains `（接続切れ・最後の情報）` / ` [DISCONNECTED — last
++  info]`, so the state survives screenshots and color-blind users.
++* A new **live** EEW clears the marking (`on_eew`), restoring the
++  active red banner.  Backfill (R7-4 rule) still never touches the
++  banner.
++
++Windows has no persistent banner (its EEW model is toast + sound +
++history row, all of which we already match); a stale *marking* is the
++honest equivalent for the banner this port adds.
++
++**Tests.** `unit_round10_gui.c` R5 (class, suffix, reveal, clear-on-new)
++and the `probe_round10_shot.c` screenshots (`eew_live_ja.png`,
++`eew_stale_ja.png` — pixel-verified).
++
++## 6. R6 — HUP/EOF drain + parser reset
++
++**v1.2.0.** The HUP branch ran before any read, so a final event
++written just before the child died was dropped, and the static
++accumulator kept a partial line that could splice into the next
++session's first line.
++
++**v1.2.1.** `on_json_input()` now always reads first (HUP/ERR only
++decide what happens *after* the pipe is empty): on HUP/EOF it drains,
++delivers every complete line, discards the incomplete final line,
++resets `jl` (`n = 0`, `discarding = false`), then does the disconnect
++bookkeeping (and the R1/R5 hooks).  The watch is removed exactly once
++(`return FALSE`); `cli_start()` adds a fresh one.
++
++**Tests.** `unit_round10_gui.c` R6: two events + a partial line, then
++HUP → both delivered, partial gone; a *new session's* first line
++parses (no splice).
++
++## 7. R7 — tsunami 解除 chime (settled parity, no change)
++
++Re-verified against the reference this round: `SoundPlayer.cs`
++(`MediatorContext_OnTsunami`) has **no `IsCancelled` branch** — the
++P2PQ_Sndt chime rings for a verified 解除 too.  Round 9 already
++restored that (the round-4 "good news must not ring" rule was our own
++invention); the round-9/10 tests pin it.  Cancellation is visibly
++distinct everywhere else (log line, toast text, history row, banner
++category), so the shared sound is exactly the Windows behavior, which
++the standing directive ("make as is Windows") makes authoritative.
++The audit itself classifies this as a policy decision, not a
++conformance defect.
++
++## 8. R8 — inter-line deadline (slowloris)
++
++`conn_t` gains `line_start` + `line_deadline_s` (default 60,
++`EPSP_LINE_DEADLINE_S` 0–3600).  `conn_recv_line()`:
++
++* the clock starts when the first byte of a *new* line lands
++  (`rbuf` was empty), and clears when that line completes;
++* while a partial line is pending the poll timeout is
++  `min(timeout_ms, deadline remaining)`; a missed deadline returns
++  −1 (connection dead);
++* an idle conn (empty `rbuf`) keeps the full caller timeout — the
++  EPSP quiet-peer behavior is unchanged.
++
++**Tests.** `unit_round10_client.c` R8: expired partial → −1; complete
++line → delivered + clock reset; idle conn → caller timeout.
++
++## 9. R10 — strict 555 area fields
++
++`on_userquake()` replaces `atoi(comma + 1)` with: the field after `,`
++must be **1–3 ASCII digits** (value 1–999).  `901junk`, `-1`, ``,
++`9999`, `9x9`, `0` are dropped exactly like an unverified 555 — they
++never reach the UI, the log or the evaluation (relay has already
++happened, so the wire behavior is untouched).  This is the Windows
++`Aggregator.AddUserquake` gate (`AreaPositions.Items.ContainsKey`);
++our `k_area_pos` is that same 138-entry table, and the aggregation
++gate (`area_pos_find()`) was already in place from round 8 — the
++missing piece was exactly the one the audit caught: the *parse*.
++
++**Tests.** `unit_round10_client.c` R10: seven malformed areas never
++emit; `115` and `906` (numeric, unmapped) still emit their raw event,
++like Windows raising the raw event for any area its aggregator then
++drops.
++
++## 10. R11 — English toast intensity notation
++
++`toast_quake()` now formats the title with `scale_disp(g_lang, …)`
++(5- / 5+ in EN) and the 震度速報 (k=1) body uses
++`scale_disp(g_lang, q->scale)` instead of the raw wire string.  All
++other EN surfaces already used the converter (round 8).
++
++**Tests.** `unit_round10_gui.c` R11: EN toast for 5弱 shows `5-`, no
++`弱`/`強` anywhere in the title.
++
++## 11. Join watchdog (audit EPSP table: "60-second join watchdog")
++
++Windows `MaintainTimer`: `processTimeoutCount = 9` ticks →
++`RequireAbort` ("サーバ通信が中断されました。後ほど再接続します。").
++Our per-step join timeouts (10 s each) could still sum to several
++minutes against a dribbling server.  `join()` now spawns a watchdog
++holding its own conn ref; if this attempt is still the current one
++after `EPSP_JOIN_WATCH_S` (default 90 s), the stalled connection is
++killed so `run()` can fail over to another server.  A newer attempt
++retires an older watchdog silently; a successful join retires it at
++the exit.
++
++**Tests.** The R2 hermetic run asserts it stayed quiet on a healthy
++join; the fire path is code-reviewed (the same `conn_kill()` the
++leave path uses).
++
++## 12. Verification
++
++* `tests/run_tests.sh` — the full suite (rounds 2–10) passes
++  end-to-end: **ALL TESTS PASSED**, ASan/UBSan clean, leak-clean on
++  the client units.
++* New `tests/round10_regress.sh` (hooked into the master suite):
++  client units, GUI units under Xvfb, hermetic R2 fake-network run.
++* Live-network spot check: 22 s run — joined, 3 peers, event stream
++  complete (14/14 lines valid JSON), final `stopped` event drained at
++  SIGTERM; healthy watchdog silence.
++* Screenshots: `eew_live_ja.png`, `eew_stale_ja.png` (pixel-verified:
++  red 0 in the stale shot, slate/amber present) shipped in
++  `screenshots/`.
++
++## 13. Deferred (documented platform policy)
++
++* **R9** (audio-failure indicator) and **R12** (all-channels-disabled
++  notice): UX enhancements with no Windows counterpart; the failure
++  paths already log.  Candidates for round 11.
++* IPv6-admission tightening (audit EPSP table): round 11.
++* Visual-QA automation beyond the shipped probes (R13): partially
++  covered (round-9/10 shot probes + widget-state units).
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/epsp_client.c b/epsp_client.c
+--- a/epsp_client.c	2026-12-03 13:46:04.000000000 +0000
++++ b/epsp_client.c	2026-12-03 15:43:36.469707858 +0000
+@@ -239,6 +239,18 @@
+     } else {
+         conn_release(c);
+     }
++    /* round 10 R4: the async relay writer (bounded FIFO; see
++     * conn_send_async).  Without a thread the queue would just
++     * fill and the peer would be dropped, so on pthread failure we
++     * mark that no writer exists — same effect as before round 10,
++     * relay stays synchronous only if the caller uses conn_send(). */
++    conn_ref(c);
++    if (pthread_create(&t, NULL, conn_writer_thread, c) == 0) {
++        pthread_detach(t);
++        c->wthread = true;
++    } else {
++        conn_release(c);
++    }
+ }
+ 
+ static void *peer_reader_thread(void *arg)
+@@ -976,10 +988,69 @@
+     return nready;
+ }
+ 
++/* ---- round 10: join watchdog (Windows MaintainTimer, round 10) ---
++ * Windows' MaintainTimer aborts a server operation after
++ * processTimeoutCount = 9 ticks x 10 s = 90 s ("サーバ通信が中断されま
++ * した。後ほど再接続します。"), forcing a failover to another server.
++ * The C join sequence already has 10 s per-step timeouts, but a server
++ * that keeps dribbling one byte per window could stretch the whole
++ * join across many steps.  This watchdog kills the connection after
++ * the deadline (EPSP_JOIN_WATCH_S, 5..600, default 90).  It holds its
++ * own conn ref; "mine" means this attempt is still the current one,
++ * so a NEWER attempt retires an older watchdog without any action.  */
++struct jw { client_t *cs; conn_t *c; };
++
++static void *join_watchdog_thread(void *arg)
++{
++    struct jw *j = arg;
++    client_t *cs = j->cs;
++    conn_t *c = j->c;
++    free(j);
++    int deadline = 90;
++    {
++        const char *e = getenv("EPSP_JOIN_WATCH_S");
++        if (e && *e) {
++            long v = strtol(e, NULL, 10);
++            if (v >= 5 && v <= 600) deadline = (int)v;
++        }
++    }
++    for (int i = 0; i < deadline * 10; i++) {
++        if (cs->stop_flag) break;
++        if (!atomic_load(&c->alive)) break;      /* already dead */
++        usleep(100 * 1000);
++    }
++    bool mine = false;
++    pthread_mutex_lock(&cs->srvop_mx);
++    if (cs->join_watch == c) { cs->join_watch = NULL; mine = true; }
++    pthread_mutex_unlock(&cs->srvop_mx);
++    if (mine && atomic_load(&c->alive)) {
++        LOGW(cs, "join watchdog (%ds): abandoning stalled connection %s",
++             deadline, c->label);
++        conn_kill(c);
++    }
++    conn_release(c);
++    return NULL;
++}
++
+ static int join(client_t *cs)
+ {
+     conn_t *c = NULL;
+     if (!connect_server(cs, &c)) return -1;
++
++    pthread_mutex_lock(&cs->srvop_mx);
++    cs->join_watch = c;
++    pthread_mutex_unlock(&cs->srvop_mx);
++    {
++        struct jw *jw = malloc(sizeof *jw);
++        if (jw) {
++            jw->cs = cs; jw->c = c;
++            conn_ref(c);
++            pthread_t wdt;
++            if (pthread_create(&wdt, NULL, join_watchdog_thread, jw) == 0)
++                pthread_detach(wdt);
++            else { conn_release(c); free(jw); }
++        }
++    }
+ #define JOIN_FAIL(...) do { LOGE(cs, __VA_ARGS__); conn_release(c); \
+                             return -1; } while (0)
+ 
+@@ -1319,10 +1390,84 @@
+     line = NULL;
+     conn_recv_line(c, 5000, &line, &llen);
+     free(line);
++    /* round 10: retire the join watchdog — this attempt succeeded */
++    pthread_mutex_lock(&cs->srvop_mx);
++    if (cs->join_watch == c) cs->join_watch = NULL;
++    pthread_mutex_unlock(&cs->srvop_mx);
+     conn_release(c);
+     return 0;
+ }
+ 
++/* ---- round 10 R2: peer growth (Windows RequirePeerDataState) ------
++ * Extracted verbatim from echo() so the low-connection watchdog can
++ * run the SAME growth outside the ~10 min echo cycle.  Serialized by
++ * srvop_mx and rate-limited by last_grow (updated here, under the same
++ * lock, so the lowconn threshold and the echo path share one clock). */
++static void grow_peers(client_t *cs, conn_t *c)
++{
++    pthread_mutex_lock(&cs->srvop_mx);
++    cs->last_grow = now_sec();
++    conn_send(c, "115", "1", cs->peer_id, strlen(cs->peer_id));
++    uint8_t *gline = NULL;
++    size_t gllen = 0;
++    if (conn_recv_line(c, 10000, &gline, &gllen) > 0 && gline) {
++        char gcode[16] = "";
++        int gh;
++        uint8_t *gd = NULL;
++        size_t gl = 0;
++        if (parse_packet(gline, gllen, gcode, sizeof gcode,
++                         &gh, &gd, &gl) &&
++            !strcmp(gcode, "235")) {
++            char newids[8][80];
++            int nnew = 0;
++            int base = peers_count(cs);
++            size_t eoff = 0;
++            for (size_t i = 0; i <= gl; i++) {
++                if (i == gl || gd[i] == ':') {
++                    if (i > eoff && nnew < 8) {
++                        char entry[160] = "";
++                        size_t n = i - eoff < sizeof entry - 1
++                                     ? i - eoff : sizeof entry - 1;
++                        memcpy(entry, gd + eoff, n);
++                        entry[n] = '\0';
++                        char ip[48];
++                        int pport;
++                        char pid[80];
++                        if (sscanf(entry, "%47[^,],%d,%79s",
++                                   ip, &pport, pid) == 3) {
++                            char label[72];
++                            snprintf(label, sizeof label, "%s:%d",
++                                     ip, pport);
++                            bool already = false;
++                            pthread_mutex_lock(&cs->peers_mx);
++                            for (int k = 0; k < cs->npeers; k++)
++                                if (!strcmp(cs->peers[k]->ip, ip))
++                                    { already = true; break; }
++                            pthread_mutex_unlock(&cs->peers_mx);
++                            if (!already && nnew + base < 4 &&
++                                connect_peer(cs, ip, pport, pid))
++                                snprintf(newids[nnew++],
++                                         sizeof newids[0], "%s", pid);
++                        }
++                    }
++                    eoff = i + 1;
++                }
++            }
++            if (nnew > 0) {
++                char ids[800];
++                size_t off2 = 0;
++                for (int i = 0; i < nnew; i++)
++                    off2 = sappendf(ids, sizeof ids, off2,
++                                    "%s%s", i ? ":" : "",
++                                    newids[i]);
++                conn_send(c, "155", "1", ids, off2);
++            }
++        }
++        free(gline);
++    }
++    pthread_mutex_unlock(&cs->srvop_mx);
++}
++
+ /* ------------------------------------------------- server echo cycle ---- */
+ 
+ static void echo(client_t *cs)
+@@ -1418,65 +1563,8 @@
+     }
+ 
+     /* try to grow at echo when below 3 peer connections */
+-    if (peers_count(cs) < 3 && cs->have_id) {
+-        conn_send(c, "115", "1", cs->peer_id, strlen(cs->peer_id));
+-        line = NULL;
+-        if (conn_recv_line(c, 10000, &line, &llen) > 0 && line) {
+-            char code2[16] = "";
+-            int h2;
+-            uint8_t *d2v = NULL;
+-            size_t l2 = 0;
+-            if (parse_packet(line, llen, code2, sizeof code2,
+-                             &h2, &d2v, &l2) &&
+-                !strcmp(code2, "235")) {
+-                char newids[8][80];
+-                int nnew = 0;
+-                int base = peers_count(cs);
+-                size_t eoff = 0;
+-                for (size_t i = 0; i <= l2; i++) {
+-                    if (i == l2 || d2v[i] == ':') {
+-                        if (i > eoff && nnew < 8) {
+-                            char entry[160] = "";
+-                            size_t n = i - eoff < sizeof entry - 1
+-                                         ? i - eoff : sizeof entry - 1;
+-                            memcpy(entry, d2v + eoff, n);
+-                            entry[n] = '\0';
+-                            char ip[48];
+-                            int pport;
+-                            char pid[80];
+-                            if (sscanf(entry, "%47[^,],%d,%79s",
+-                                       ip, &pport, pid) == 3) {
+-                                char label[72];
+-                                snprintf(label, sizeof label, "%s:%d",
+-                                         ip, pport);
+-                                bool already = false;
+-                                pthread_mutex_lock(&cs->peers_mx);
+-                                for (int k = 0; k < cs->npeers; k++)
+-                                    if (!strcmp(cs->peers[k]->ip, ip))
+-                                        { already = true; break; }
+-                                pthread_mutex_unlock(&cs->peers_mx);
+-                                if (!already && nnew + base < 4 &&
+-                                    connect_peer(cs, ip, pport, pid))
+-                                    snprintf(newids[nnew++],
+-                                             sizeof newids[0], "%s", pid);
+-                            }
+-                        }
+-                        eoff = i + 1;
+-                    }
+-                }
+-                if (nnew > 0) {
+-                    char ids[800];
+-                    size_t off2 = 0;
+-                    for (int i = 0; i < nnew; i++)
+-                        off2 = sappendf(ids, sizeof ids, off2,
+-                                        "%s%s", i ? ":" : "",
+-                                        newids[i]);
+-                    conn_send(c, "155", "1", ids, off2);
+-                }
+-            }
+-            free(line);
+-        }
+-    }
++    if (peers_count(cs) < 3 && cs->have_id)
++        grow_peers(cs, c);
+ 
+     /* refresh protocol time + network size */
+     conn_send(c, "118", "1", NULL, 0);
+@@ -1588,6 +1676,10 @@
+         conn_release(snap[i]);
+     }
+     emit_jsonf(cs, "\"type\":\"status\",\"event\":\"stopped\"");
++    /* round 10 R3: drain the event queue (bounded) BEFORE the log file
++     * is closed, so the final "stopped" event and everything still
++     * queued reaches both sinks. */
++    jsonq_stop(cs);
+     if (cs->logf) {
+         pthread_mutex_lock(&cs->log_mx);
+         fclose(cs->logf);
+@@ -1615,9 +1707,14 @@
+     int n = peers_snapshot(cs, snap, MAX_PEERS);
+     char hb[16];
+     snprintf(hb, sizeof hb, "%d", hops + 1);
++    /* round 10 R4: the relay enqueue is non-blocking (bounded per-peer
++     * FIFO + writer thread).  The EPSP order — dedupe, relay, verify —
++     * is unchanged; what changes is that a slow peer can no longer
++     * stall the reader BEFORE local verification/display.  Windows
++     * never blocks its reader on a peer either (async sockets).    */
+     for (int i = 0; i < n; i++) {
+         if (snap[i] != from &&
+-            conn_send(snap[i], code, hb, data, dlen))
++            conn_send_async(snap[i], code, hb, data, dlen))
+             __atomic_add_fetch(&cs->st_relay, 1, __ATOMIC_RELAXED);
+         conn_release(snap[i]);
+     }
+@@ -2676,7 +2773,25 @@
+     size_t uqlen = flen[5];
+     const uint8_t *comma = memchr(uq, ',', uqlen);
+     if (!comma) return;
+-    int area = atoi((const char *)comma + 1);
++    /* Round 10 (Manus R10): STRICT area parse.  atoi() silently turned
++     * "901junk" into 901 and "-1" into -1, so a *signed* 555 could push
++     * a fabricated area into the event stream.  The Windows reference
++     * carries the raw string in the event and its Aggregator drops every
++     * code missing from AreaPositions (AddUserquake: `if (!Items.
++     * ContainsKey) return;`) — nothing downstream ever sees it.  Our
++     * equivalent: the field after ',' must be 1-3 ASCII digits (1-999);
++     * anything else is a malformed signed payload and is dropped like
++     * an unverified one (relay already happened, so the wire behavior
++     * is untouched).                                                 */
++    size_t alen = uqlen - (size_t)(comma + 1 - uq);
++    if (alen == 0 || alen > 3) return;
++    int area = 0;
++    for (size_t i = 0; i < alen; i++) {
++        uint8_t ch = comma[1 + i];
++        if (ch < '0' || ch > '9') return;
++        area = area * 10 + (int)(ch - '0');
++    }
++    if (area < 1) return;      /* "000"/"00" — not a real area */
+ 
+     /* Like the Windows client (MediatorContext): an UNVERIFIED 555 never
+      * reaches the UI at all — it cannot inflate counts and must not
+@@ -3063,8 +3178,80 @@
+ 
+ /* -------------------------------------------------------------- run ----- */
+ 
++/* ---- round 10 R2: low-connection watchdog (Windows MaintainTimer) -
++ * Windows ticks every 10 s; while connected it re-runs Maintain — which
++ * contains the 115 peer-data request — once the echo interval (600 s)
++ * has passed, OR after just 6 ticks (60 s) whenever Connections < 2
++ * (echoIntervalThresholdIfLackOfConnection).  The old C client only
++ * grew peers inside the ~10 min server echo, so a peer die-off during
++ * an earthquake could leave it without a peer path for minutes.  This
++ * thread ports the accelerated rule: while joined and below
++ * EPSP_LOWCONN_MIN connections, and at least EPSP_LOWCONN_THRESH_S since
++ * the last growth attempt, it opens its own short server session and
++ * runs the same grow_peers() the echo path uses.  EPSP liveness
++ * (611/631, 10-30 s) and the echo cadence itself are untouched.     */
++static void *lowconn_thread(void *arg)
++{
++    client_t *cs = arg;
++    int tick = 10, thresh = 60, want = 2;
++    {
++        const char *e = getenv("EPSP_LOWCONN_TICK_S");
++        if (e && *e) {
++            long v = strtol(e, NULL, 10);
++            if (v >= 1 && v <= 600) tick = (int)v;
++        }
++    }
++    {
++        const char *e = getenv("EPSP_LOWCONN_THRESH_S");
++        if (e && *e) {
++            long v = strtol(e, NULL, 10);
++            if (v >= 1 && v <= 3600) thresh = (int)v;
++        }
++    }
++    {
++        const char *e = getenv("EPSP_LOWCONN_MIN");
++        if (e && *e) {
++            long v = strtol(e, NULL, 10);
++            if (v >= 0 && v <= MAX_PEERS) want = (int)v;
++        }
++    }
++
++    while (!cs->stop_flag) {
++        for (int i = 0; i < tick * 10 && !cs->stop_flag; i++)
++            usleep(100 * 1000);
++        if (cs->stop_flag) break;
++        if (!cs->have_id) continue;              /* not joined yet */
++        if (peers_count(cs) >= want) continue;   /* healthy */
++
++        pthread_mutex_lock(&cs->srvop_mx);
++        bool fire = (now_sec() - cs->last_grow) >= (double)thresh;
++        pthread_mutex_unlock(&cs->srvop_mx);
++        if (!fire) continue;
++
++        conn_t *c = NULL;
++        if (!connect_server(cs, &c)) continue;
++        if (!server_greeting(cs, c)) { conn_release(c); continue; }
++        LOGI(cs, "low-connection watchdog: %d peers, requesting peer data",
++             peers_count(cs));
++        grow_peers(cs, c);
++        /* close the short session politely (119/239) */
++        conn_send(c, "119", "1", NULL, 0);
++        uint8_t *l2 = NULL;
++        size_t l2n = 0;
++        conn_recv_line(c, 5000, &l2, &l2n);
++        free(l2);
++        conn_release(c);
++    }
++    return NULL;
++}
++
+ static void run(client_t *cs)
+ {
++    /* round 10 R3: the event writer starts BEFORE anything is emitted
++     * (the old code wrote the GUI pipe synchronously on whatever
++     * thread emitted the event — see epsp_util.c). */
++    jsonq_start(cs);
++
+     LOGI(cs, "EPSP client starting (protocol %s, area %d)",
+          EPSP_PROTOCOL_VERSION, cs->opt.area);
+     emit_jsonf(cs, "\"type\":\"status\",\"event\":\"started\","
+@@ -3090,6 +3277,9 @@
+     pthread_t t;
+     if (pthread_create(&t, NULL, echo_timer_thread, cs) == 0)
+         pthread_detach(t);
++    /* round 10 R2: accelerated peer replacement while below 2 conns */
++    if (pthread_create(&t, NULL, lowconn_thread, cs) == 0)
++        pthread_detach(t);
+     if ((isatty(STDIN_FILENO) || cs->opt.uq_stdin) &&
+         pthread_create(&t, NULL, stdin_thread, cs) == 0)
+         pthread_detach(t);
+@@ -3155,6 +3345,9 @@
+     pthread_mutex_init(&cs->uq_mx, NULL);
+     pthread_mutex_init(&cs->log_mx, NULL);
+     pthread_mutex_init(&cs->inbound_mx, NULL);
++    pthread_mutex_init(&cs->srvop_mx, NULL);
++    pthread_mutex_init(&cs->jq_mx, NULL);
++    pthread_cond_init(&cs->jq_cv, NULL);
+     cs->pending_inbound = 0;
+     cs->run_deadline = 0.0;
+ }
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/epsp_common.h b/epsp_common.h
+--- a/epsp_common.h	2026-12-03 13:46:04.000000000 +0000
++++ b/epsp_common.h	2026-12-03 15:45:40.390402170 +0000
+@@ -98,6 +98,39 @@
+     pthread_mutex_t send_mx;
+     int      refs;             /* one per reader/echo thread + creator  */
+     pthread_mutex_t ref_mx;
++
++    /* ---- round 10 (Manus audit R8): inter-line deadline ----------
++     * conn_recv_line() restarts its poll timeout on every partial
++     * read, so a peer trickling one byte per timeout keeps a reader
++     * slot busy forever (slowloris).  line_start is set when the first
++     * byte of a still-incomplete line lands and cleared when the line
++     * completes; while a partial line is pending the poll timeout is
++     * min(timeout_ms, remaining deadline) and a missed deadline kills
++     * the connection.  An IDLE conn (empty rbuf) keeps the full caller
++     * timeout — normal quiet-peer behavior is unchanged.             */
++    time_t   line_start;
++    int      line_deadline_s;  /* default 60; EPSP_LINE_DEADLINE_S (2-3600) */
++
++    /* ---- round 10 (Manus audit R4): async relay writer ------------
++     * The reader thread relays synchronously today, so one slow peer
++     * (TCP window full) blocks the reader behind conn_send() up to its
++     * 10 s deadline BEFORE local verify/display (relay-first order is
++     * EPSP-mandated, so the delay itself is the bug).  Peers now get a
++     * bounded FIFO of pre-built frames and a writer thread; relay
++     * enqueues and returns immediately.  Per-peer ordering is kept
++     * (FIFO), dedupe->relay->verify order is kept, and a peer that
++     * overflows the queue is dropped — the Windows client never blocks
++     * its reader on a peer either (fully async sockets).             */
++#define WQ_CAP     256         /* frames; 256 x (<=512 KB) but see bytes */
++#define WQ_BYTES_MAX (4 * 1024 * 1024)
++    struct { uint8_t *buf; size_t len; } wq[WQ_CAP];
++    int      wq_head, wq_count;
++    size_t   wq_bytes;
++    pthread_mutex_t wq_mx;
++    pthread_cond_t  wq_cv;
++    pthread_t wtid;
++    bool     wthread;          /* writer thread ever started            */
++    _Atomic bool wq_quit;     /* writer: drain and exit                */
+ } conn_t;
+ 
+ conn_t *conn_new(int fd, const char *ip, int port);
+@@ -112,6 +145,13 @@
+             __attribute__((format(printf, 4, 5)));
+ bool    conn_send(conn_t *c, const char *code, const char *hops,
+                   const void *data, size_t dlen);
++/* Non-blocking enqueue onto the peer writer queue (round 10).  Builds
++ * the identical wire frame; false = peer dead or queue overflow (the
++ * peer is then marked dead and drained).  Server conns never use it. */
++bool    conn_send_async(conn_t *c, const char *code, const char *hops,
++                  const void *data, size_t dlen);
++/* Writer thread body (round 10); spawned per admitted peer.          */
++void   *conn_writer_thread(void *arg);
+ /* 1 = line produced, 0 = timeout, -1 = connection dead */
+ int     conn_recv_line(conn_t *c, int timeout_ms,
+                        uint8_t **line, size_t *len);
+@@ -180,6 +220,17 @@
+ typedef struct ap_ent { int code; int peers; } ap_ent_t;
+ #define AP_MAX 1024 /* covers every epsp-area code plus EEW markers */
+ 
++/* ---- round 10 (Manus audit R3): bounded JSON event queue ----------
++ * emit_jsonf() wrote the GUI pipe synchronously on the reader thread;
++ * a burst of 551s against a stalled GTK loop fills the 64 KB pipe and
++ * blocks the network reader mid-event.  With the writer running,
++ * emit_jsonf() only enqueues (bounded below); a full queue drops the
++ * NEW event, counts it and a later "overflow" notice event is
++ * emitted on recovery.  Without a writer (unit probes that call
++ * handlers directly) the old synchronous path is kept.         */
++#define JSONQ_CAP        1024
++#define JSONQ_BYTES_MAX (8 * 1024 * 1024)
++
+ struct client {
+     struct options  opt;
+ 
+@@ -228,6 +279,36 @@
+ 
+     FILE           *logf;
+     pthread_mutex_t log_mx;
++
++    /* ---- round 10 ---------------------------------------------------
++     * srvop_mx serializes every out-of-band server operation so the
++     * echo thread, the low-connection watchdog and the join watchdog
++     * can never race each other's request/response sequences.        */
++    pthread_mutex_t srvop_mx;
++    double          last_grow;   /* monotonic ts of the last 115 attempt;
++                                  * lowconn refuses to fire twice within
++                                  * the threshold window (Windows
++                                  * MaintainTimer: echo every 600 s,
++                                  * accelerated to 60 s while
++                                  * Connections < 2)                   */
++    conn_t         *join_watch;  /* conn the 90 s join watchdog may kill
++                                  * (Windows MaintainTimer
++                                  * processTimeoutCount = 9 x 10 s)     */
++
++    /* Bounded JSON event queue (see emit_jsonf above).  jq_started is
++     * written once by jsonq_start() before the thread exists and read
++     * by every emitting thread — a plain bool is fine for that
++     * publish; the queue state itself is under jq_mx.               */
++    struct { char *line; } jq[JSONQ_CAP];
++    int      jq_head, jq_count;
++    size_t   jq_bytes;
++    pthread_mutex_t jq_mx;
++    pthread_cond_t  jq_cv;
++    pthread_t jq_tid;
++    bool     jq_started;
++    bool     jq_quit;
++    long     jq_dropped;    /* total events dropped (full queue)        */
++    long     jq_notice;     /* dropped since the last overflow notice   */
+ };
+ 
+ double   protocol_time(client_t *cs);
+@@ -284,6 +365,8 @@
+                                                   * cp932 conversion!)  */
+ void        emit_jsonf(client_t *cs, const char *fmt, ...)
+          __attribute__((format(printf, 2, 3)));
++void        jsonq_start(client_t *cs);   /* idempotent                 */
++void        jsonq_stop(client_t *cs);    /* drain (bounded), join      */
+ char       *exe_dir(void);   /* malloc'd directory of this executable    */
+ 
+ /* ---------------------------------------------------- epsp_verify.c -----
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/epsp_gui.c b/epsp_gui.c
+--- a/epsp_gui.c	2026-12-03 13:46:04.000000000 +0000
++++ b/epsp_gui.c	2026-12-03 15:45:27.636330811 +0000
+@@ -196,6 +196,14 @@
+     int     cli_uq_fd;         /* write end (child stdin)              */
+     bool    cli_running;
+     GIOChannel *cli_io;
++    /* round 10 R1/R5: the Windows client (MaintainTimer) keeps its
++     * connection alive on its own; an unexpected child exit is not a
++     * user decision, so the GUI restarts it every 10 s until the user
++     * disconnects — and marks the EEW banner stale while it is down. */
++    bool    want_run;         /* the user wants a connection           */
++    bool    pending_restart;  /* a restart timer is scheduled          */
++    int     restarts;         /* auto-restart attempts (display)       */
++    bool    eew_stale;        /* banner is a disconnected leftover     */
+ 
+     /* network state */
+     long    net_size;
+@@ -1382,8 +1390,11 @@
+ {
+     const char *state_txt = st.connected
+         ? L("接続中", "Connected")
+-        : (st.cli_running ? L("接続中…", "Connecting…")
+-                          : L("未接続", "Disconnected"));
++        : (st.cli_running
++            ? L("接続中…", "Connecting…")
++            : st.pending_restart
++              ? L("再接続中…（自動）", "Reconnecting… (auto)")
++              : L("未接続", "Disconnected"));
+     char buf[128];
+ 
+     snprintf(buf, sizeof buf, "%s%s%s", L("状態: ", "State: "),
+@@ -2001,13 +2012,13 @@
+     else
+         snprintf(title, sizeof title, "%s (%s %s%s)",
+                  L(kname_ja[k], kname_en[k]), q->occurred,
+-                 L("震度", "intensity "), scale_disp(LANG_JA, q->scale));
++                 L("震度", "intensity "), scale_disp(g_lang, q->scale));
+     char body[1024];
+     if (k == 1) {
+         char areas[768] = "";
+         quake_toast_scaleprompt_body(q, areas, sizeof areas);
+         snprintf(body, sizeof body, "%s%s%s",
+-                 L("震度", "Intensity "), q->scale,
++                 L("震度", "Intensity "), scale_disp(g_lang, q->scale),
+                  areas[0] ? ": " : "");
+         if (areas[0])
+             snprintf(body + strlen(body), sizeof body - strlen(body),
+@@ -2409,17 +2420,32 @@
+      * the banner from Client_OnEEW only, ReadAndAddHistories never does. */
+     eew_rec_t *e = (st.neews > 0 && st.eews[0].live) ? &st.eews[0] : NULL;
+ 
++    /* round 10 R5 (Manus): after the child is lost the banner keeps
++     * showing the last live record.  Mark it as a stale leftover (own
++     * CSS class + explicit suffix) instead of silently "active" —
++     * a new LIVE EEW clears the flag (see on_eew).                   */
++    bool stale = st.eew_stale && e && !e->cancelled && !e->test;
++
+     gtk_widget_set_name(ui.lb_eew_banner,
+         !e ? "eew-banner" :
++        stale        ? "eew-banner-stale" :
+         e->cancelled ? "eew-banner-cancel" :
+         e->test      ? "eew-banner-test"   : "eew-banner");
+-    gtk_label_set_text(GTK_LABEL(ui.lb_eew_banner),
+-        !e ? "" :
+-        e->cancelled ? L("緊急地震速報（取消）", "EEW CANCELLED") :
+-        e->test      ? L("緊急地震速報（配信試験・テスト）",
+-                         "EEW TEST DISTRIBUTION") :
+-                       L("緊急地震速報（警報・簡易）",
+-                         "EMERGENCY EARTHQUAKE ALERT (simple)"));
++    {
++        char btxt[256];
++        snprintf(btxt, sizeof btxt, "%s",
++            !e ? "" :
++            e->cancelled ? L("緊急地震速報（取消）", "EEW CANCELLED") :
++            e->test      ? L("緊急地震速報（配信試験・テスト）",
++                             "EEW TEST DISTRIBUTION") :
++                           L("緊急地震速報（警報・簡易）",
++                             "EMERGENCY EARTHQUAKE ALERT (simple)"));
++        if (stale)
++            snprintf(btxt + strlen(btxt), sizeof btxt - strlen(btxt), "%s",
++                     L("（接続切れ・最後の情報）",
++                       " [DISCONNECTED — last info]"));
++        gtk_label_set_text(GTK_LABEL(ui.lb_eew_banner), btxt);
++    }
+     /* An UNVERIFIED 561 must not raise the banner at all (Grok BUG-013;
+      * the Windows client never forwards invalid EEW events to the UI).
+      * The history row still shows it with the テスト tag.              */
+@@ -2442,6 +2468,8 @@
+     memset(e, 0, sizeof *e);
+     e->active = true;
+     e->live = true;
++    /* round 10 R5: a new LIVE EEW ends any stale marking */
++    st.eew_stale = false;
+     jget_str(line, "hypocenter", e->hyp_name, sizeof e->hyp_name);
+     jget_bool(line, "cancelled", &e->cancelled);
+     jget_bool(line, "test", &e->test);
+@@ -2711,6 +2739,20 @@
+ 
+ /* ==================================================== dispatcher ======= */
+ 
++/* round 10 R3: the client bounded its event queue and had to drop
++ * events — an explicit, visible degraded-state record. */
++static void on_overflow(const char *line)
++{
++    long dropped = 0;
++    jget_long(line, "dropped", &dropped);
++    log_append(L("クライアントの処理が追いつかず %ld 件のイベントを破棄しました"
++                 "（GUI が遅延しています）",
++                 "client could not keep up: %ld events dropped "
++                 "(GUI lagging)"),
++               dropped);
++    update_status_widgets();
++}
++
+ static void dispatch_line(const char *line)
+ {
+     char type[32] = "";
+@@ -2721,6 +2763,7 @@
+     else if (!strcmp(type, "eew"))         on_eew(line);
+     else if (!strcmp(type, "userquake"))   on_userquake(line);
+     else if (!strcmp(type, "userquake_eval")) on_userquake_eval(line);
++    else if (!strcmp(type, "overflow"))    on_overflow(line);
+     else if (!strcmp(type, "areapeers")) {
+         long n;
+         bool sok = true;
+@@ -2775,6 +2818,28 @@
+     return ndiscard;
+ }
+ 
++/* round 10 R1: restart tick (Windows MaintainTimer: while Disconnected
++ * it fires RequireConnect every 10 s tick).  One timer at a time; a
++ * running child's new watch reschedules on its next exit.          */
++static gboolean restart_timer_cb(gpointer data)
++{
++    (void)data;
++    st.pending_restart = false;         /* this tick consumed the slot */
++    if (!st.want_run)
++        return FALSE;                   /* user changed their mind */
++    if (cli_start()) {
++        log_append("%s", L("クライアントを再起動しました",
++                           "client restarted"));
++        update_status_widgets();
++        return FALSE;                   /* done; a fresh watch is active */
++    }
++    st.pending_restart = true;          /* keep trying every 10 s */
++    log_append("%s", L("クライアント再起動に失敗、10 秒後に再試行します",
++                       "restart failed; retrying in 10 s"));
++    update_status_widgets();
++    return TRUE;
++}
++
+ static gboolean on_json_input(GIOChannel *io, GIOCondition cond,
+                               gpointer data)
+ {
+@@ -2783,15 +2848,12 @@
+     static char acc[(1u << 20) + 65536];
+     static jline_t jl = { acc, sizeof acc, 0, false };
+ 
+-    if (cond & (G_IO_HUP | G_IO_ERR)) {
+-        st.connected = false;
+-        st.cli_running = false;
+-        st.peers = 0;
+-        log_append("%s", L("クライアント接続が終了しました",
+-                           "client connection closed"));
+-        update_status_widgets();
+-        return FALSE;
+-    }
++    /* round 10 R6: HUP/ERR may be reported while the child's final
++     * events are still sitting in the pipe (IN|HUP can even arrive as
++     * HUP alone).  Drain everything readable BEFORE declaring the
++     * session closed, so the last alert is never dropped.          */
++    bool hup = (cond & (G_IO_HUP | G_IO_ERR)) != 0;
++    bool eof = false;
+ 
+     gchar buf[32768];
+     gsize bytes = 0;
+@@ -2802,21 +2864,48 @@
+         if (err) { g_error_free(err); err = NULL; }
+         if (rc == G_IO_STATUS_AGAIN) break;
+         if (rc != G_IO_STATUS_NORMAL || bytes == 0) {
+-            if (rc == G_IO_STATUS_EOF) {
+-                st.connected = false;
+-                st.cli_running = false;
+-                log_append("%s", L("クライアントが終了しました",
+-                                   "client exited"));
+-                update_status_widgets();
+-                return FALSE;
+-            }
++            if (rc == G_IO_STATUS_EOF) eof = true;
+             break;
+         }
+         if (jline_feed(&jl, buf, bytes, dispatch_line) > 0)
+             log_append("%s", L("過大なJSON行を破棄しました",
+                                "discarded an oversized JSON line"));
+     }
+-    return TRUE;
++
++    if (!hup && !eof)
++        return TRUE;
++
++    /* round 10 R6: discard any incomplete final line and reset the
++     * accumulator — a stale partial line from THIS session must never
++     * be spliced onto the next child's first line.                   */
++    jl.n = 0;
++    jl.discarding = false;
++
++    st.connected = false;
++    st.cli_running = false;
++    st.peers = 0;
++    st.have_key = false;
++    log_append("%s", hup
++        ? L("クライアント接続が終了しました", "client connection closed")
++        : L("クライアントが終了しました", "client exited"));
++
++    if (st.want_run) {
++        /* round 10 R1: an unexpected exit while the user still wants
++         * the connection is NOT a user decision — restart after 10 s
++         * like the Windows MaintainTimer (RequireConnect per tick). */
++        st.restarts++;
++        st.pending_restart = true;
++        log_append(L("10 秒後にクライアントを再起動します (%d 回目)",
++                     "restarting the client in 10 s (attempt %d)"),
++                   st.restarts);
++        g_timeout_add_seconds(10, restart_timer_cb, NULL);
++        /* round 10 R5: the EEW banner (if visible) is now a leftover
++         * of a dead session — mark it stale, never silently active. */
++        st.eew_stale = true;
++        eew_apply();
++    }
++    update_status_widgets();
++    return FALSE;    /* the watch dies with the pipe; cli_start re-adds */
+ }
+ 
+ /* =================================================== area combo ========= */
+@@ -2929,6 +3018,7 @@
+ static void on_destroy(GtkWidget *w, gpointer data)
+ {
+     (void)w; (void)data;
++    st.want_run = false;      /* round 10 R1: never restart at shutdown */
+     save_config();
+     cli_stop();
+     gtk_main_quit();
+@@ -2977,6 +3067,7 @@
+     st.en_tts =
+         gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.chk_en_tts));
+     settings_collect_ntf();
++    st.want_run = true;       /* round 10 R1: user asked for a connection */
+     if (cli_start())
+         update_status_widgets();
+     save_config();
+@@ -2985,6 +3076,7 @@
+ static void on_disconnect(GtkButton *b, gpointer data)
+ {
+     (void)b; (void)data;
++    st.want_run = false;      /* round 10 R1: user decision — no restart */
+     cli_stop();
+     update_status_widgets();
+ }
+@@ -2992,9 +3084,10 @@
+ static void on_conn_toggle(GtkButton *b, gpointer data)
+ {
+     (void)b; (void)data;
+-    if (st.cli_running)
++    if (st.cli_running) {
++        st.want_run = false;  /* round 10 R1: user decision */
+         cli_stop();
+-    else {
++    } else {
+         /* take the settings from the dialog widgets if built */
+         if (ui.spin_port)
+             st.port = (int)gtk_spin_button_get_value(
+@@ -3002,6 +3095,7 @@
+         if (ui.chk_listen)
+             st.listen = gtk_toggle_button_get_active(
+                             GTK_TOGGLE_BUTTON(ui.chk_listen));
++        st.want_run = true;  /* round 10 R1 */
+         cli_start();
+     }
+     update_status_widgets();
+@@ -3249,6 +3343,10 @@
+         "  font-weight: 700; padding: 12px; }\n"
+         "#eew-banner-cancel { background: #546e7a; color: #fff; font-size: 20px;"
+         "  font-weight: 700; padding: 12px; }\n"
++        "/* round 10 R5: the live record is a leftover of a dead session "
++           "— muted slate + amber, clearly NOT an active alert */"
++        "#eew-banner-stale { background: #37474f; color: #ffd54f; font-size: 20px;"
++        "  font-weight: 700; padding: 12px; }\n"
+         "/* forged 551/552 (final-bug-list #1/#2): an unsigned packet used to"
+         "   look EXACTLY like a real one — only silent.  This banner is the"
+         "   loudest element on screen while such an item is shown.        */\n"
+@@ -5072,6 +5170,7 @@
+ 
+     /* auto-connect on launch, like the Windows P2PQuake */
+     if (!st.demo) {
++        st.want_run = true;  /* round 10 R1: keep it alive from launch */
+         cli_start();
+         update_status_widgets();
+     }
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/epsp_util.c b/epsp_util.c
+--- a/epsp_util.c	2026-12-03 13:46:04.000000000 +0000
++++ b/epsp_util.c	2026-12-03 15:48:23.407321098 +0000
+@@ -303,6 +303,27 @@
+     buf_init(&c->rbuf);
+     pthread_mutex_init(&c->send_mx, NULL);
+     pthread_mutex_init(&c->ref_mx, NULL);
++
++    /* round 10 R8: inter-line deadline (default 60 s, test override via
++     * EPSP_LINE_DEADLINE_S; 0 disables the deadline).  A fresh conn has
++     * no pending line: line_start stays 0 until a partial line exists. */
++    c->line_start = 0;
++    c->line_deadline_s = 60;
++    {
++        const char *e = getenv("EPSP_LINE_DEADLINE_S");
++        if (e && *e) {
++            long v = strtol(e, NULL, 10);
++            if (v < 0) v = 0;
++            if (v > 3600) v = 3600;
++            c->line_deadline_s = (int)v;
++        }
++    }
++
++    /* round 10 R4: peer writer queue (empty until a writer is spawned) */
++    c->wq_head = c->wq_count = 0;
++    c->wq_bytes = 0;
++    pthread_mutex_init(&c->wq_mx, NULL);
++    pthread_cond_init(&c->wq_cv, NULL);
+     return c;
+ }
+ 
+@@ -321,6 +342,17 @@
+     if (n > 0) return;
+     close(c->fd);
+     buf_free(&c->rbuf);
++    /* round 10 R4: a conn with zero refs has no writer thread left
++     * (it held its own ref) — free whatever an un-drained queue still
++     * holds and drop the primitives. */
++    pthread_mutex_lock(&c->wq_mx);
++    for (int i = 0; i < c->wq_count; i++)
++        free(c->wq[(c->wq_head + i) % WQ_CAP].buf);
++    c->wq_count = 0;
++    c->wq_bytes = 0;
++    pthread_mutex_unlock(&c->wq_mx);
++    pthread_mutex_destroy(&c->wq_mx);
++    pthread_cond_destroy(&c->wq_cv);
+     pthread_mutex_destroy(&c->send_mx);
+     pthread_mutex_destroy(&c->ref_mx);
+     free(c);
+@@ -352,23 +384,34 @@
+     return off + (want < room ? want : room);
+ }
+ 
+-bool conn_send(conn_t *c, const char *code, const char *hops,
+-               const void *data, size_t dlen)
++/* Build one "CODE HOPS [ DATA ]\r\n" wire frame (round 10: shared by the
++ * synchronous conn_send() and the async conn_send_async() so the two
++ * paths can never diverge in format). */
++static uint8_t *build_frame(const char *code, const char *hops,
++                            const void *data, size_t dlen, size_t *out_len)
+ {
+     size_t clen = strlen(code), hlen = strlen(hops);
+     size_t total = clen + 1 + hlen + (dlen ? 1 + dlen : 0) + 2;
+     uint8_t *line = malloc(total);
+-    if (!line) return false;
++    if (!line) return NULL;
+     size_t off = 0;
+     memcpy(line + off, code, clen); off += clen;
+     line[off++] = ' ';
+     memcpy(line + off, hops, hlen); off += hlen;
+     if (dlen) { line[off++] = ' '; memcpy(line + off, data, dlen); off += dlen; }
+     line[off++] = '\r'; line[off++] = '\n';
++    *out_len = off;
++    return line;
++}
+ 
++/* Blocking write of one complete frame with the 10 s POLLOUT deadline.
++ * Used by conn_send() (server/echo/handshake paths) and, per frame, by
++ * the peer writer thread.  on failure the conn is marked dead.        */
++static bool frame_write(conn_t *c, const uint8_t *line, size_t off)
++{
+     bool ok = true;
+     pthread_mutex_lock(&c->send_mx);
+-    if (!c->alive) { pthread_mutex_unlock(&c->send_mx); free(line); return false; }
++    if (!atomic_load(&c->alive)) { pthread_mutex_unlock(&c->send_mx); return false; }
+     size_t sent = 0;
+     while (sent < off) {
+         ssize_t n = write(c->fd, line + sent, off - sent);
+@@ -381,12 +424,104 @@
+         if (n < 0 && errno == EINTR) continue;
+         ok = false; break;
+     }
+-    if (!ok) c->alive = false;
++    if (!ok) atomic_store(&c->alive, false);
+     pthread_mutex_unlock(&c->send_mx);
++    return ok;
++}
++
++bool conn_send(conn_t *c, const char *code, const char *hops,
++               const void *data, size_t dlen)
++{
++    size_t off = 0;
++    uint8_t *line = build_frame(code, hops, data, dlen, &off);
++    if (!line) return false;
++    bool ok = frame_write(c, line, off);
+     free(line);
+     return ok;
+ }
+ 
++/* ---- round 10 R4: non-blocking relay enqueue ---------------------
++ * Enqueues one pre-built frame on the peer's bounded FIFO.  On a full
++ * queue (WQ_CAP frames or WQ_BYTES_MAX bytes) the peer is declared
++ * dead and its queue is drained — a peer that far behind will never
++ * catch up, and the Windows reference never blocks the reader on it
++ * either (async sockets).  The relay loop in epsp_client.c counts only
++ * successful enqueues, so the stats keep their meaning.             */
++bool conn_send_async(conn_t *c, const char *code, const char *hops,
++                     const void *data, size_t dlen)
++{
++    size_t off = 0;
++    uint8_t *line = build_frame(code, hops, data, dlen, &off);
++    if (!line) return false;
++
++    pthread_mutex_lock(&c->wq_mx);
++    if (!atomic_load(&c->alive)) {
++        pthread_mutex_unlock(&c->wq_mx);
++        free(line);
++        return false;
++    }
++    if (c->wq_count >= WQ_CAP || c->wq_bytes + off > WQ_BYTES_MAX) {
++        /* overflow: drop the peer, drain the queue */
++        atomic_store(&c->alive, false);
++        for (int i = 0; i < c->wq_count; i++)
++            free(c->wq[(c->wq_head + i) % WQ_CAP].buf);
++        c->wq_count = 0;
++        c->wq_bytes = 0;
++        pthread_cond_broadcast(&c->wq_cv);
++        pthread_mutex_unlock(&c->wq_mx);
++        free(line);
++        return false;
++    }
++    c->wq[(c->wq_head + c->wq_count) % WQ_CAP].buf = line;
++    c->wq[(c->wq_head + c->wq_count) % WQ_CAP].len = off;
++    c->wq_count++;
++    c->wq_bytes += off;
++    pthread_cond_signal(&c->wq_cv);
++    pthread_mutex_unlock(&c->wq_mx);
++    return true;
++}
++
++/* Peer writer thread: drains the FIFO in order.  It owns one conn ref
++ * for its lifetime, so conn_release() cannot free the queue under it.
++ * It exits when wq_quit is set and the queue is empty; a dead conn
++ * still drains (the socket writes fail fast and the frames are just
++ * freed), which keeps the teardown simple.                          */
++void *conn_writer_thread(void *arg)
++{
++    conn_t *c = arg;
++    for (;;) {
++        pthread_mutex_lock(&c->wq_mx);
++        while (c->wq_count == 0 && !atomic_load(&c->wq_quit)) {
++            struct timespec ts;
++            clock_gettime(CLOCK_REALTIME, &ts);
++            ts.tv_sec += 1;
++            pthread_cond_timedwait(&c->wq_cv, &c->wq_mx, &ts);
++            if (!atomic_load(&c->alive)) {
++                /* dead peer: nothing will ever be enqueued again */
++                break;
++            }
++        }
++        if (c->wq_count == 0) {
++            bool quit = atomic_load(&c->wq_quit);
++            pthread_mutex_unlock(&c->wq_mx);
++            if (quit || !atomic_load(&c->alive)) break;
++            continue;
++        }
++        uint8_t *buf = c->wq[c->wq_head].buf;
++        size_t len = c->wq[c->wq_head].len;
++        c->wq_head = (c->wq_head + 1) % WQ_CAP;
++        c->wq_count--;
++        c->wq_bytes -= len;
++        pthread_mutex_unlock(&c->wq_mx);
++
++        if (atomic_load(&c->alive))
++            frame_write(c, buf, len);
++        free(buf);
++    }
++    conn_release(c);
++    return NULL;
++}
++
+ int conn_recv_line(conn_t *c, int timeout_ms,
+                    uint8_t **line, size_t *len)
+ {
+@@ -408,10 +543,27 @@
+             out[linelen] = '\0';
+             buf_consume(&c->rbuf, idx + 1);
+             *line = out; *len = linelen;
++            c->line_start = 0;        /* round 10 R8: no pending line */
+             return 1;
+         }
+         if (c->rbuf.len > MAX_LINE) return -1;          /* runaways */
+ 
++        /* round 10 R8 (slowloris): while a partial line is pending the
++         * poll timeout is capped by the remaining inter-line deadline
++         * (60 s from the FIRST byte of that line).  A peer that only
++         * ever trickles can no longer hold a reader slot forever.  An
++         * idle conn (rbuf empty) is untouched — quiet peers keep the
++         * full caller timeout.                                        */
++        if (c->rbuf.len > 0 && c->line_deadline_s > 0 && c->line_start > 0) {
++            long spent = (long)(time(NULL) - c->line_start);
++            long rem_s = (long)c->line_deadline_s - spent;
++            if (rem_s <= 0)
++                return -1;                  /* deadline missed: dead */
++            long rem_ms = rem_s * 1000;
++            if (rem_ms < (long)timeout_ms)
++                timeout_ms = (int)rem_ms;
++        }
++
+         struct pollfd pfd = { c->fd, POLLIN, 0 };
+         int pr = poll(&pfd, 1, timeout_ms);
+         if (pr == 0) return 0;
+@@ -428,7 +580,14 @@
+             return -1;
+         }
+         c->last_rx = time(NULL);
+-        buf_append(&c->rbuf, tmp, (size_t)n);
++        {
++            size_t before = c->rbuf.len;
++            buf_append(&c->rbuf, tmp, (size_t)n);
++            /* the first byte of a NEW (still incomplete) line starts
++             * the inter-line clock */
++            if (before == 0 && c->rbuf.len > 0 && c->line_start == 0)
++                c->line_start = time(NULL);
++        }
+     }
+ }
+ 
+@@ -990,23 +1149,75 @@
+     return json_quote(s ? s : "");
+ }
+ 
+-void emit_jsonf(client_t *cs, const char *fmt, ...)
++/* ts/protocol_ts stamps shared by emit_jsonf() and the queue writer
++ * (round 10; the formatting itself is unchanged).                    */
++
++/* Bounded write() of one buffer: on a full pipe (EAGAIN) it waits at
++ * most 250 ms per attempt and gives up after two stalls (~500 ms) —
++ * used by the JSON queue writer so a stalled GUI can never block the
++ * drain (Manus audit R3).  On a blocking fd (sync fallback path) it
++ * behaves like a plain write loop.                                  */
++static bool pipe_write_nb(int fd, const char *buf, size_t n)
++{
++    size_t off = 0;
++    int stalls = 0;
++    while (off < n) {
++        ssize_t w = write(fd, buf + off, n - off);
++        if (w > 0) { off += (size_t)w; continue; }
++        if (w < 0 && errno == EINTR) continue;
++        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++            struct pollfd pfd = { fd, POLLOUT, 0 };
++            if (poll(&pfd, 1, 250) <= 0 && ++stalls >= 2)
++                return false;
++            continue;
++        }
++        return false;
++    }
++    return true;
++}
++
++static void json_make_stamps(client_t *cs, char *ts, size_t tsz,
++                             char *pts, size_t ptsz)
+ {
+-    if (!cs->logf && cs->opt.json_fd < 0) return;
+     /* "ts" is the LOCAL WALL CLOCK with a UTC offset — protocol_time()
+      * (local clock + server offset) made timestamps jump mid-stream by
+      * the server skew (observed ~7 min on p2pquake.info) and disagree
+      * with the console log for the same event (final-bug-list, JSON ts
+      * jumps mid-stream).  The network clock is preserved separately in
+      * "protocol_ts" (always JST, like every other protocol timestamp). */
+-    char ts[40], pts[40];
+     time_t wall = time(NULL);
+     struct tm tmv;
+     localtime_r(&wall, &tmv);
+-    strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S%z", &tmv);
++    strftime(ts, tsz, "%Y-%m-%dT%H:%M:%S%z", &tmv);
+     time_t pt = (time_t)(protocol_time(cs) + 9.0 * 3600.0);
+     gmtime_r(&pt, &tmv);
+-    strftime(pts, sizeof pts, "%Y-%m-%dT%H:%M:%S+09:00", &tmv);
++    strftime(pts, ptsz, "%Y-%m-%dT%H:%M:%S+09:00", &tmv);
++}
++
++/* One complete JSON line (with trailing '\n') to both sinks: the log
++ * file mirror and the --json-fd stream.  Returns false only when the
++ * json_fd write failed.  With the writer running the fd is O_NONBLOCK
++ * and pipe_write_nb() bounds a stall; without a writer (unit probes)
++ * the fd keeps its original (usually blocking) mode, i.e. the old
++ * synchronous behavior.                                             */
++static bool json_sinks_write(client_t *cs, const char *line)
++{
++    pthread_mutex_lock(&cs->log_mx);
++    if (cs->logf) {
++        fputs(line, cs->logf);
++        fflush(cs->logf);
++    }
++    pthread_mutex_unlock(&cs->log_mx);
++    if (cs->opt.json_fd >= 0)
++        return pipe_write_nb(cs->opt.json_fd, line, strlen(line));
++    return true;
++}
++
++void emit_jsonf(client_t *cs, const char *fmt, ...)
++{
++    if (!cs->logf && cs->opt.json_fd < 0) return;
++    char ts[40], pts[40];
++    json_make_stamps(cs, ts, sizeof ts, pts, sizeof pts);
+ 
+     /* size the body exactly (was a fixed 8192-byte buffer that cut large
+      * 551s mid-token => invalid JSON).  1 MB sanity cap.               */
+@@ -1021,20 +1232,153 @@
+     vsnprintf(body, (size_t)need + 1, fmt, ap2);
+     va_end(ap2);
+ 
+-    pthread_mutex_lock(&cs->log_mx);
+-    if (cs->logf) {
+-        fprintf(cs->logf, "{\"ts\":\"%s\",\"protocol_ts\":\"%s\",%s}\n",
+-                ts, pts, body);
+-        fflush(cs->logf);
++    char *line = NULL;
++    if (asprintf(&line, "{\"ts\":\"%s\",\"protocol_ts\":\"%s\",%s}\n",
++                 ts, pts, body) < 0)
++        line = NULL;
++    free(body);
++    if (!line) return;
++
++    /* round 10 R3: enqueue for the writer thread; a full queue drops
++     * the NEW event (bounded) and counts it — the recovery notice is
++     * emitted by the writer once it drains.
++     *
++     * jq_started is read WITHOUT the jq_mx lock here on purpose: it is
++     * written exactly once (by jsonq_start) before the writer thread
++     * exists, and the direct-handler unit tests build client_t by hand
++     * WITHOUT client_init() — they must keep working on the old
++     * synchronous path, which must not touch jq_mx at all.  A stale
++     * false read only costs one synchronous write; a stale true read
++     * is impossible (jsonq_start completes before anything emits).  */
++    if (cs->jq_started) {
++        pthread_mutex_lock(&cs->jq_mx);
++        if (!cs->jq_started) {         /* re-check under the lock */
++            pthread_mutex_unlock(&cs->jq_mx);
++            json_sinks_write(cs, line);
++            free(line);
++            return;
++        }
++        size_t ln = strlen(line);
++        if (cs->jq_count >= JSONQ_CAP ||
++            cs->jq_bytes + ln > JSONQ_BYTES_MAX) {
++            cs->jq_dropped++;
++            cs->jq_notice++;
++            pthread_mutex_unlock(&cs->jq_mx);
++            free(line);
++            return;
++        }
++        cs->jq[(cs->jq_head + cs->jq_count) % JSONQ_CAP].line = line;
++        cs->jq_count++;
++        cs->jq_bytes += ln;
++        pthread_cond_signal(&cs->jq_cv);
++        pthread_mutex_unlock(&cs->jq_mx);
++        return;
+     }
+-    if (cs->opt.json_fd >= 0) {
+-        FILE *fh = fdopen(dup(cs->opt.json_fd), "a");
+-        if (fh) {
+-            fprintf(fh, "{\"ts\":\"%s\",\"protocol_ts\":\"%s\",%s}\n",
+-                    ts, pts, body);
+-            fclose(fh);
++
++    /* no writer (probes / direct handler calls): the old sync path */
++    json_sinks_write(cs, line);
++    free(line);
++}
++
++/* Emit the "overflow" recovery notice once the queue has drained. */
++static void jsonq_flush_notice(client_t *cs)
++{
++    long n = 0;
++    pthread_mutex_lock(&cs->jq_mx);
++    n = cs->jq_notice;
++    if (n > 0) cs->jq_notice = 0;
++    pthread_mutex_unlock(&cs->jq_mx);
++    if (n <= 0) return;
++    char ts[40], pts[40];
++    json_make_stamps(cs, ts, sizeof ts, pts, sizeof pts);
++    char buf[160];
++    snprintf(buf, sizeof buf,
++             "{\"ts\":\"%s\",\"protocol_ts\":\"%s\","
++             "\"type\":\"overflow\",\"dropped\":%ld}\n",
++             ts, pts, n);
++    json_sinks_write(cs, buf);
++    LOGW(cs, "JSON event queue overflow: %ld events dropped", n);
++}
++
++static void *jsonq_thread(void *arg)
++{
++    client_t *cs = arg;
++    for (;;) {
++        pthread_mutex_lock(&cs->jq_mx);
++        while (cs->jq_count == 0 && !cs->jq_quit)
++            pthread_cond_wait(&cs->jq_cv, &cs->jq_mx);
++        if (cs->jq_count == 0) {          /* empty + quit */
++            pthread_mutex_unlock(&cs->jq_mx);
++            break;
+         }
++        char *line = cs->jq[cs->jq_head].line;
++        cs->jq_head = (cs->jq_head + 1) % JSONQ_CAP;
++        cs->jq_count--;
++        cs->jq_bytes -= strlen(line);
++        bool quitting = cs->jq_quit;
++        pthread_mutex_unlock(&cs->jq_mx);
++
++        bool ok = json_sinks_write(cs, line);
++        free(line);
++        if (!ok) {
++            /* the pipe stalled too long: count the lost event; while
++             * quitting, one failure bulk-drops the rest so shutdown
++             * stays bounded.                                         */
++            pthread_mutex_lock(&cs->jq_mx);
++            cs->jq_dropped++;
++            cs->jq_notice++;
++            if (quitting) {
++                for (int i = 0; i < cs->jq_count; i++)
++                    free(cs->jq[(cs->jq_head + i) % JSONQ_CAP].line);
++                cs->jq_count = 0;
++                cs->jq_bytes = 0;
++            }
++            pthread_mutex_unlock(&cs->jq_mx);
++        }
++        if (cs->jq_count == 0)
++            jsonq_flush_notice(cs);
+     }
+-    pthread_mutex_unlock(&cs->log_mx);
+-    free(body);
++    jsonq_flush_notice(cs);
++    return NULL;
++}
++
++void jsonq_start(client_t *cs)
++{
++    if (!cs->logf && cs->opt.json_fd < 0) return;
++    pthread_mutex_lock(&cs->jq_mx);
++    if (cs->jq_started) { pthread_mutex_unlock(&cs->jq_mx); return; }
++    /* the writer's writes are bounded: never block the drain on a full
++     * GUI pipe for more than ~500 ms per line                        */
++    if (cs->opt.json_fd >= 0) {
++        int fl = fcntl(cs->opt.json_fd, F_GETFL, 0);
++        if (fl >= 0) fcntl(cs->opt.json_fd, F_SETFL, fl | O_NONBLOCK);
++    }
++    cs->jq_quit = false;
++    cs->jq_started = true;          /* published before the thread exists */
++    pthread_mutex_unlock(&cs->jq_mx);
++    if (pthread_create(&cs->jq_tid, NULL, jsonq_thread, cs) != 0) {
++        pthread_mutex_lock(&cs->jq_mx);
++        cs->jq_started = false;     /* fall back to the synchronous path */
++        pthread_mutex_unlock(&cs->jq_mx);
++    }
++}
++
++void jsonq_stop(client_t *cs)
++{
++    /* unlocked fast path: hand-built unit clients (no client_init)
++     * never have a writer — same reasoning as in emit_jsonf().     */
++    if (!cs->jq_started) return;
++    pthread_mutex_lock(&cs->jq_mx);
++    bool started = cs->jq_started;
++    if (started) {
++        cs->jq_quit = true;
++        pthread_cond_broadcast(&cs->jq_cv);
++    }
++    pthread_mutex_unlock(&cs->jq_mx);
++    if (!started) return;
++    pthread_join(cs->jq_tid, NULL);
++    pthread_mutex_lock(&cs->jq_mx);
++    cs->jq_started = false;
++    cs->jq_quit = false;
++    pthread_mutex_unlock(&cs->jq_mx);
+ }
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/tests/probe_round10_shot.c b/tests/probe_round10_shot.c
+--- a/tests/probe_round10_shot.c	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/probe_round10_shot.c	2026-12-03 16:00:12.273297170 +0000
+@@ -0,0 +1,110 @@
++/*
++ * probe_round10_shot.c — visual check of the round-10 GUI additions.
++ *
++ *  1. A live EEW, then an unexpected child exit (want_run) — the
++ *     banner must switch to the stale class with the explicit
++ *     （接続切れ・最後の情報） suffix, and the status bar must show
++ *     再接続中…（自動） with the restart notice in the log view.
++ *  2. A new LIVE EEW clears the stale marking.
++ *
++ * Run under Xvfb; build like tests/unit_round10_gui.c.
++ */
++#define main gui_main
++#include "../epsp_gui.c"
++#undef main
++
++/* silent stubs (no audio, no desktop notifications in the sandbox) */
++void voice_init(void) {}
++void voice_chime_quake(const char *k, const char *s) { (void)k; (void)s; }
++void voice_chime_userquake(void) {}
++void voice_chime_tsunami(void) {}
++void voice_chime_eew(bool t) { (void)t; }
++void voice_speak_english(const char *t) { (void)t; }
++void voice_guidance_eew(int h, const int *c, int n, bool a, bool b,
++                        bool c2, bool d)
++{ (void)h; (void)c; (void)n; (void)a; (void)b; (void)c2; (void)d; }
++void notify_send(const char *s, const char *b) { (void)s; (void)b; }
++bool notify_available(void) { return false; }
++
++static void save_shot(GtkWidget *w, const char *path)
++{
++    while (gtk_events_pending()) gtk_main_iteration();
++    GdkWindow *win = gtk_widget_get_window(w);
++    if (!win) { fprintf(stderr, "no window for %s\n", path); return; }
++    int wd = gdk_window_get_width(win), ht = gdk_window_get_height(win);
++    GdkPixbuf *pb = gdk_pixbuf_get_from_window(win, 0, 0, wd, ht);
++    if (!pb) { fprintf(stderr, "pixbuf failed for %s\n", path); return; }
++    gdk_pixbuf_save(pb, path, "png", NULL, NULL);
++    g_object_unref(pb);
++    printf("saved %s (%dx%d)\n", path, wd, ht);
++}
++
++static void child_lost(void)
++{
++    /* simulate the pipe EOF the restarted-child watch reports */
++    int pfd[2];
++    if (pipe(pfd) != 0) return;
++    close(pfd[1]);
++    GIOChannel *io = g_io_channel_unix_new(pfd[0]);
++    g_io_channel_set_encoding(io, NULL, NULL);
++    g_io_channel_set_buffered(io, FALSE);
++    on_json_input(io, (GIOCondition)(G_IO_IN | G_IO_HUP), NULL);
++    g_io_channel_unref(io);
++    close(pfd[0]);
++}
++
++int main(int argc, char **argv)
++{
++    const char *outdir = argc > 1 ? argv[1] : ".";
++    gtk_init(&argc, &argv);
++    conf_path_init();
++    load_config();
++    load_area_table();
++    map_load();
++    build_ui();
++    apply_language();
++    update_status_widgets();
++    gtk_widget_show_all(ui.win);
++    st.want_run = true;      /* the user still wants the connection */
++
++    /* live EEW banner */
++    dispatch_line(
++        "{\"type\":\"eew\",\"hypocenter\":\"三陸沖\",\"hyp_code\":756,"
++        "\"regions\":[\"宮城\",\"岩手\",\"青森\"],\"codes\":[744,743,742],"
++        "\"cancelled\":false,\"test\":false,\"follow_up\":false,"
++        "\"sig_ok\":true}");
++    while (gtk_events_pending()) gtk_main_iteration();
++    {
++        char p[4096];
++        snprintf(p, sizeof p, "%s/eew_live_ja.png", outdir);
++        save_shot(ui.win, p);
++    }
++
++    /* unexpected child exit: banner goes stale + status shows the
++     * auto-reconnect state + the log records the schedule          */
++    child_lost();
++    update_status_widgets();
++    while (gtk_events_pending()) gtk_main_iteration();
++    {
++        char p[4096];
++        snprintf(p, sizeof p, "%s/eew_stale_ja.png", outdir);
++        save_shot(ui.win, p);
++    }
++    printf("banner class: %s\n", gtk_widget_get_name(ui.lb_eew_banner));
++    printf("banner text: %s\n",
++           gtk_label_get_text(GTK_LABEL(ui.lb_eew_banner)));
++
++    /* a new LIVE EEW clears the stale marking */
++    dispatch_line(
++        "{\"type\":\"eew\",\"hypocenter\":\"福島県沖\",\"hyp_code\":761,"
++        "\"regions\":[\"福島\",\"茨城\"],\"codes\":[461,464],"
++        "\"cancelled\":false,\"test\":false,\"follow_up\":true,"
++        "\"sig_ok\":true}");
++    while (gtk_events_pending()) gtk_main_iteration();
++    printf("after new EEW: class=%s stale=%d\n",
++           gtk_widget_get_name(ui.lb_eew_banner), (int)st.eew_stale);
++
++    st.want_run = false;     /* leave a clean state */
++    st.pending_restart = false;
++    return 0;
++}
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/tests/round10_regress.sh b/tests/round10_regress.sh
+--- a/tests/round10_regress.sh	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/round10_regress.sh	2026-12-03 15:55:33.102740591 +0000
+@@ -0,0 +1,114 @@
++#!/bin/bash
++# round10_regress.sh — round-10 (Manus v1.2.0 audit) regression tests.
++#
++# Builds and runs:
++#   unit_round10_client.c  (R10 area parse, R3 queue, R8 deadline, R4)
++#   unit_round10_gui.c     (R1 restart gate, R5 stale banner, R6 drain)
++#   + a hermetic fake-network check of R2 (low-connection watchdog:
++#     Windows MaintainTimer accelerated peer replacement) and the
++#     join watchdog path staying quiet on a healthy join.
++#
++# Usage: tests/round10_regress.sh [build_dir]     (default: source root)
++set -u
++cd "$(dirname "$0")/.."
++ROOT=$PWD
++cd "$ROOT"
++
++FAIL=0
++ok()   { echo "  PASS: $1"; }
++bad()  { echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
++
++GT=${GT:-/home/z/my-project/gtkroot}
++if [ -d "$GT/usr/lib/x86_64-linux-gnu/pkgconfig" ]; then
++    export PKG_CONFIG_PATH="$GT/usr/lib/x86_64-linux-gnu/pkgconfig:$GT/usr/share/pkgconfig"
++    export PKG_CONFIG_SYSROOT_DIR=""
++    GTK_CFLAGS=$(pkg-config --cflags gtk+-3.0 2>/dev/null)
++    GTK_LIBS=$(pkg-config --libs gtk+-3.0 2>/dev/null)
++    GTK_LIBS="$GTK_LIBS -L$GT/usr/lib/x86_64-linux-gnu"
++else
++    GTK_CFLAGS=$(pkg-config --cflags gtk+-3.0 2>/dev/null)
++    GTK_LIBS=$(pkg-config --libs gtk+-3.0 2>/dev/null)
++fi
++
++SAN="-fsanitize=address,undefined -fno-omit-frame-pointer"
++BD=${1:-/tmp/r10build}
++mkdir -p "$BD"
++
++echo "== unit_round10_client (ASan+UBSan) =="
++cc -O1 -g $SAN -std=gnu11 -D_GNU_SOURCE -I"$ROOT" \
++   "$ROOT/tests/unit_round10_client.c" \
++   "$ROOT/epsp_util.c" "$ROOT/epsp_verify.c" \
++   -lpthread -lm -lssl -lcrypto -o "$BD/unit10c" 2>"$BD/unit10c.cc" \
++    || { cat "$BD/unit10c.cc"; bad "unit_round10_client build"; }
++ASAN_OPTIONS=detect_leaks=1 "$BD/unit10c" >"$BD/unit10c.log" 2>&1
++RC=$?
++[ $RC -eq 0 ] && ok "round-10 client units (R10/R3/R8/R4) — ASan/UBSan clean" \
++              || { cat "$BD/unit10c.log"; bad "round-10 client units"; }
++
++echo "== unit_round10_gui (ASan+UBSan, Xvfb) =="
++if [ -n "$GTK_CFLAGS" ]; then
++    cc -O1 -g $SAN -std=gnu11 -D_GNU_SOURCE -I"$ROOT" $GTK_CFLAGS \
++       "$ROOT/tests/unit_round10_gui.c" \
++       "$ROOT/epsp_util.c" "$ROOT/epsp_verify.c" \
++       $GTK_LIBS -lpthread -lm -lssl -lcrypto \
++       -o "$BD/unit10g" 2>"$BD/unit10g.cc" \
++        || { cat "$BD/unit10g.cc"; bad "unit_round10_gui build"; }
++    Xvfb :77 >/dev/null 2>&1 &
++    XV=$!
++    sleep 0.6
++    # round-9 convention: the GUI unit runs with detect_leaks=0 —
++    # gtk_init's one-shot fontconfig/pango caches are library
++    # allocations, not ours (see tests/round9_regress.sh).
++    DISPLAY=:77 ASAN_OPTIONS=detect_leaks=0 \
++        LD_LIBRARY_PATH="$GT/usr/lib/x86_64-linux-gnu" \
++        "$BD/unit10g" >"$BD/unit10g.log" 2>&1
++    RC=$?
++    kill $XV 2>/dev/null
++    [ $RC -eq 0 ] && ok "round-10 GUI units (R1/R5/R6) — ASan/UBSan clean" \
++                  || { cat "$BD/unit10g.log"; bad "round-10 GUI units"; }
++else
++    bad "unit_round10_gui: no GTK available"
++fi
++
++echo "== R2: low-connection watchdog (hermetic fake network) =="
++# fake join with ZERO reachable peers, accelerated knobs:
++#   tick 1 s, threshold 3 s, want 2 -> the watchdog must open extra
++#   server sessions (115) long before any 600 s echo could.
++FAKE_PEERS="127.0.0.9,6916,refused" python3 tests/fake_server.py 25 9995 \
++    > /tmp/r10fakesrv.log 2>&1 &
++SRV=$!
++sleep 0.5
++cc -O1 -g $SAN -std=gnu11 -D_GNU_SOURCE -I"$ROOT" \
++   "$ROOT/epsp_client.c" "$ROOT/epsp_util.c" "$ROOT/epsp_verify.c" \
++   -lpthread -lm -lssl -lcrypto -o "$BD/r10client" 2>/dev/null
++cc -shared -fPIC -O2 -o "$BD/connect_shim_r10.so" tests/connect_shim.c -ldl
++ASAN_LIB=$(cc -print-file-name=libasan.so)
++CONNECT_SHIM_PORT=9995 LD_PRELOAD="$ASAN_LIB":"$BD/connect_shim_r10.so" \
++    ASAN_OPTIONS=detect_leaks=0 \
++    EPSP_LOWCONN_TICK_S=1 EPSP_LOWCONN_THRESH_S=3 EPSP_LOWCONN_MIN=2 \
++    timeout 16 "$BD/r10client" --port 6919 --duration 15 --debug \
++    --log /tmp/r10uq.jsonl > /tmp/r10client.log 2>&1 </dev/null
++kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
++
++N115=$(grep -c "\[fake\] 115" /tmp/r10fakesrv.log)
++N119=$(grep -c "\[fake\] 119" /tmp/r10fakesrv.log)
++[ "${N115:-0}" -ge 3 ] \
++    && ok "R2: accelerated peer request fired ($N115 x 115; join + watchdog)" \
++    || { echo "  (only $N115 115s; log tail:)"; tail -5 /tmp/r10fakesrv.log; bad "R2: not enough 115 requests"; }
++[ "${N119:-0}" -ge 3 ] \
++    && ok "R2: every watchdog session closed politely (119/239 x $N119)" \
++    || bad "R2: short sessions not closed politely"
++grep -q "low-connection watchdog" /tmp/r10client.log \
++    && ok "R2: watchdog activity logged by the client" \
++    || bad "R2: no watchdog log line"
++grep -q "join watchdog" /tmp/r10client.log \
++    && bad "join watchdog fired on a HEALTHY join (too aggressive)" \
++    || ok "join watchdog stayed quiet on a healthy join (90 s default)"
++
++echo
++if [ $FAIL -eq 0 ]; then
++    echo "ROUND-10 REGRESSION: ALL PASS"
++    exit 0
++fi
++echo "ROUND-10 REGRESSION: $FAIL FAILURE(S)"
++exit 1
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/tests/run_tests.sh b/tests/run_tests.sh
+--- a/tests/run_tests.sh	2026-12-03 13:46:04.000000000 +0000
++++ b/tests/run_tests.sh	2026-12-03 15:56:29.897057708 +0000
+@@ -407,6 +407,16 @@
+     fi
+ fi
+ 
++echo "== round-10 regression (Manus v1.2.0 audit, Windows parity) =="
++if [ -x tests/round10_regress.sh ]; then
++    if tests/round10_regress.sh > /tmp/round10.log 2>&1; then
++        ok "round-10 audit fixes: all unit checks pass"
++    else
++        cat /tmp/round10.log
++        bad "round-10 audit fixes: all unit checks pass"
++    fi
++fi
++
+ echo
+ if [ $FAIL -eq 0 ]; then
+     echo "ALL TESTS PASSED"
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/tests/unit_round10_client.c b/tests/unit_round10_client.c
+--- a/tests/unit_round10_client.c	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/unit_round10_client.c	2026-12-03 15:55:23.647687839 +0000
+@@ -0,0 +1,282 @@
++/*
++ * unit_round10_client.c — regression tests for the round-10 client
++ * changes (Manus v1.2.0 audit, resolved the Windows way).
++ *
++ *   R10  strict 555 area parse: "901junk"/"-1"/""/"9999"/"0" never
++ *        reach the event stream; "115"/"906" do (raw event; eval gate
++ *        unchanged).  Windows evidence: Aggregator.AddUserquake drops
++ *        every area missing from AreaPositions.
++ *   R3   bounded JSON event queue: a json_fd pipe nobody reads fills,
++ *        events are dropped and counted, and an "overflow" notice
++ *        event is emitted once the queue drains.
++ *   R8   inter-line deadline: a partial line past its deadline kills
++ *        the conn; a completed line resets the clock; an idle conn
++ *        keeps the full caller timeout.
++ *   R4   async relay queue: a congested peer (full send buffer) hits
++ *        the bounded FIFO, is declared dead and drained; further
++ *        enqueues fail fast; the local thread was never blocked.
++ *
++ * Build/run via tests/round10_regress.sh (ASan + UBSan).
++ */
++#define main client_main
++#include "../epsp_client.c"
++#undef main
++
++#include <assert.h>
++
++static int g_fail;
++#define CHECK(cond, name) do {                                   \
++    if (cond) printf("  PASS: %s\n", name);                      \
++    else { printf("  FAIL: %s\n", name); g_fail++; }             \
++} while (0)
++
++/* ------------------------------------------------------------- R10 ---- */
++
++static ssize_t pipe_read_all(int fd, char *buf, size_t sz)
++{
++    size_t off = 0;
++    while (off < sz - 1) {
++        ssize_t n = read(fd, buf + off, sz - 1 - off);
++        if (n > 0) { off += (size_t)n; continue; }
++        if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
++        break;
++    }
++    buf[off] = '\0';
++    return (ssize_t)off;
++}
++
++/* build "sig:expiry:pub:keysig:keyexp:<unique>,<AREA>" — every report
++ * carries a UNIQUE pub key: the 多重発信 guard (one report per key per
++ * 300 s, Windows UserquakeDuplicateRemover) would otherwise eat the
++ * second report of the test, which is CORRECT behavior.            */
++static size_t mk_555(char *out, size_t sz, const char *area)
++{
++    return (size_t)snprintf(out, sz,
++        "SIG123:2026/12/04 00-00-00:TESTPUBKEY-%s:KSIG456:"
++        "2026/12/04 01-00-00:uniq-%s,%s",
++        area, area, area);
++}
++
++static void test_r10_area(void)
++{
++    printf("R10 — strict 555 area parse (Windows Aggregator gate)\n");
++    client_t cs;
++    client_init(&cs);
++
++    int pfd[2];
++    assert(pipe(pfd) == 0);
++    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
++    cs.opt.json_fd = pfd[1];
++
++    static const char *junk[] = {
++        "901junk", "-1", "", "9999", "0", "9x9", "1a5"
++    };
++    for (size_t i = 0; i < sizeof junk / sizeof junk[0]; i++) {
++        char d[512];
++        size_t n = mk_555(d, sizeof d, junk[i]);
++        on_userquake(&cs, (const uint8_t *)d, n, true);
++    }
++    char d[512];
++    size_t n = mk_555(d, sizeof d, "115");
++    on_userquake(&cs, (const uint8_t *)d, n, true);
++    n = mk_555(d, sizeof d, "906");
++    on_userquake(&cs, (const uint8_t *)d, n, true);
++
++    close(pfd[1]);
++    cs.opt.json_fd = -1;               /* stop further emits        */
++    char out[65536];
++    ssize_t got = pipe_read_all(pfd[0], out, sizeof out);
++    close(pfd[0]);
++
++    CHECK(got > 0, "R10: some events emitted for the valid areas");
++    CHECK(strstr(out, "\"area\":115,") != NULL,
++          "R10: mapped area 115 produced its raw userquake event");
++    CHECK(strstr(out, "\"area\":906,") != NULL,
++          "R10: unmapped-but-numeric 906 still emits (raw event; the "
++          "eval gate is separate, like Windows)");
++    CHECK(strstr(out, "junk") == NULL && strstr(out, "9x9") == NULL,
++          "R10: malformed area fields never reached the event stream");
++    CHECK(strstr(out, "\"area\":901,") == NULL,
++          "R10: atoi('901junk') would have fabricated area 901 — none");
++    CHECK(strstr(out, "\"area\":-1,") == NULL,
++          "R10: no negative area event");
++    CHECK(strstr(out, "\"area\":9999,") == NULL,
++          "R10: 4-digit overflow never emitted");
++}
++
++/* -------------------------------------------------------------- R3 ---- */
++
++static void test_r3_queue(void)
++{
++    printf("R3 — bounded JSON event queue + overflow notice\n");
++    client_t cs;
++    client_init(&cs);
++
++    int pfd[2];
++    assert(pipe(pfd) == 0);
++    fcntl(pfd[0], F_SETFL, O_NONBLOCK);
++    cs.opt.json_fd = pfd[1];
++
++    jsonq_start(&cs);
++    CHECK(cs.jq_started, "R3: writer thread started");
++
++    /* flood far past the 1024-line / 8 MB caps with nobody reading */
++    char filler[96];
++    memset(filler, 'x', sizeof filler - 1);
++    filler[sizeof filler - 1] = '\0';
++    for (int i = 0; i < 3000; i++)
++        emit_jsonf(&cs,
++                   "\"type\":\"status\",\"event\":\"tick\",\"seq\":%d,"
++                   "\"pad\":\"%s\"", i, filler);
++
++    /* drain the pipe: the writer catches up, then must emit the
++     * "overflow" notice once the queue empties                  */
++    char out[512 * 1024];
++    size_t off = 0;
++    time_t t0 = time(NULL);
++    while (time(NULL) - t0 < 10) {
++        char chunk[16384];
++        ssize_t n = read(pfd[0], chunk, sizeof chunk);
++        if (n > 0 && off + (size_t)n < sizeof out) {
++            memcpy(out + off, chunk, (size_t)n);
++            off += (size_t)n;
++            out[off] = '\0';
++            if (strstr(out, "\"type\":\"overflow\""))
++                break;
++            continue;
++        }
++        if (n < 0 && errno == EINTR) continue;
++        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
++            usleep(20000);
++            continue;
++        }
++        usleep(20000);
++    }
++    out[off < sizeof out - 1 ? off : sizeof out - 1] = '\0';
++
++    CHECK(strstr(out, "\"type\":\"overflow\"") != NULL,
++          "R3: overflow notice event emitted after the drain");
++    {
++        const char *ov = strstr(out, "\"type\":\"overflow\"");
++        long dropped = -1;
++        if (ov) {
++            const char *dp = strstr(ov, "\"dropped\":");
++            if (dp) dropped = strtol(dp + 10, NULL, 10);
++        }
++        CHECK(dropped >= 1 && dropped <= 3000,
++              "R3: notice carries a plausible dropped count");
++    }
++    CHECK(cs.jq_dropped >= 1, "R3: jq_dropped counter advanced");
++
++    jsonq_stop(&cs);
++    CHECK(!cs.jq_started, "R3: writer stopped and joined");
++    close(pfd[1]);
++    close(pfd[0]);
++}
++
++/* -------------------------------------------------------------- R8 ---- */
++
++static void test_r8_deadline(void)
++{
++    printf("R8 — inter-line deadline (slowloris)\n");
++    int sp[2];
++    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
++    conn_t *c = conn_new(sp[0], "127.0.0.1", 4242);
++
++    /* a partial line, already past a 5 s deadline -> dead */
++    buf_append(&c->rbuf, "551 1 partial-no-newline", 24);
++    c->line_deadline_s = 5;
++    c->line_start = time(NULL) - 10;
++    uint8_t *line = NULL;
++    size_t llen = 0;
++    int rc = conn_recv_line(c, 5000, &line, &llen);
++    CHECK(rc == -1, "R8: expired partial line returns -1 (conn dead)");
++
++    /* fresh conn, complete line available -> returns it and resets */
++    conn_t *c2 = conn_new(sp[1], "127.0.0.1", 4243);
++    buf_append(&c2->rbuf, "611 1 hello\r\n", 13);
++    c2->line_start = time(NULL);
++    rc = conn_recv_line(c2, 5000, &line, &llen);
++    CHECK(rc == 1 && llen == 11 && !memcmp(line, "611 1 hello", 11),
++          "R8: complete line delivered");
++    CHECK(c2->line_start == 0, "R8: clock reset after the line completed");
++    free(line);
++
++    /* idle conn (empty rbuf) keeps the full caller timeout */
++    rc = conn_recv_line(c2, 200, &line, &llen);
++    CHECK(rc == 0, "R8: idle conn still times out at the caller's "
++                   "value (quiet-peer behavior unchanged)");
++
++    conn_release(c);
++    conn_release(c2);
++    close(sp[0]);
++    close(sp[1]);
++}
++
++/* -------------------------------------------------------------- R4 ---- */
++
++static void test_r4_relay_queue(void)
++{
++    printf("R4 — bounded async relay queue (slow peer dropped)\n");
++    int sp[2];
++    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
++    /* shrink the send buffer: the writer stalls almost immediately */
++    int sb = 2048;
++    setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &sb, sizeof sb);
++    setsockopt(sp[1], SOL_SOCKET, SO_RCVBUF, &sb, sizeof sb);
++    conn_t *c = conn_new(sp[0], "127.0.0.1", 6916);
++    c->line_deadline_s = 2;    /* irrelevant here; keep the default path */
++
++    /* start the writer exactly like spawn_peer_threads() does */
++    conn_ref(c);
++    pthread_t wtid;
++    assert(pthread_create(&wtid, NULL, conn_writer_thread, c) == 0);
++
++    /* never read sp[1]: the kernel buffer fills after a few frames */
++
++    char frame[4096];
++    memset(frame, 'R', sizeof frame);
++    int n_true = 0, n_false = 0;
++    for (int i = 0; i < 300; i++) {
++        if (conn_send_async(c, "551", "2", frame, sizeof frame))
++            n_true++;
++        else
++            n_false++;
++    }
++    CHECK(n_true >= 100 && n_false >= 40,
++          "R4: FIFO filled past the cap (enqueued some, overflowed later)");
++    CHECK(!atomic_load(&c->alive),
++          "R4: peer declared dead at overflow (like a Windows peer that "
++          "never reads)");
++
++    /* further enqueues fail fast, never block the caller */
++    struct timespec t0, t1;
++    clock_gettime(CLOCK_MONOTONIC, &t0);
++    bool ok = conn_send_async(c, "551", "2", frame, sizeof frame);
++    clock_gettime(CLOCK_MONOTONIC, &t1);
++    double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
++    CHECK(!ok && ms < 100.0,
++          "R4: enqueue on a dropped peer returns false in <100 ms");
++
++    /* teardown: wake the writer's stalled poll, join, free */
++    conn_kill(c);
++    pthread_join(wtid, NULL);
++    conn_release(c);
++    close(sp[0]);
++    close(sp[1]);
++    printf("  (R4 stats: enqueued=%d overflowed=%d)\n", n_true, n_false);
++}
++
++int main(void)
++{
++    test_r10_area();
++    test_r3_queue();
++    test_r8_deadline();
++    test_r4_relay_queue();
++    if (g_fail) {
++        printf("unit_round10_client: %d FAILURE(S)\n", g_fail);
++        return 1;
++    }
++    printf("unit_round10_client: all checks passed\n");
++    return 0;
++}
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/tests/unit_round10_gui.c b/tests/unit_round10_gui.c
+--- a/tests/unit_round10_gui.c	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/unit_round10_gui.c	2026-12-03 15:56:21.731011940 +0000
+@@ -0,0 +1,247 @@
++/*
++ * unit_round10_gui.c — regression tests for the round-10 GUI changes.
++ *
++ *   R6  on_json_input() drains the pipe on HUP/EOF before closing the
++ *       session and resets the accumulator (a stale partial line is
++ *       never spliced onto the next child's first line).
++ *   R5  an unexpected child exit (want_run) marks the EEW banner stale
++ *       (own CSS class + explicit suffix); a new LIVE EEW clears it.
++ *   R1  want_run gates the auto-restart: unexpected exit schedules the
++ *       10 s timer (Windows MaintainTimer), a user disconnect does
++ *       not, and the timer keeps retrying while cli_start() fails.
++ *
++ * Harness: epsp_gui.c #included with main renamed (pattern of
++ * tests/unit_round9_gui.c); voice_* and notify_send are STUBS.  Needs
++ * a display: run under Xvfb.  Build/run via tests/round10_regress.sh
++ * (ASan + UBSan).
++ */
++#define main gui_main
++#include "../epsp_gui.c"
++#undef main
++
++#include <assert.h>
++
++static int g_fail;
++#define CHECK(cond, name) do {                                   \
++    if (cond) printf("  PASS: %s\n", name);                      \
++    else { printf("  FAIL: %s\n", name); g_fail++; }             \
++} while (0)
++
++/* ---------- recording stubs for the voice / notify layer ---------- */
++static char g_notify_title[4][256];
++static char g_notify_body[4][1024];
++static int g_notify_n;
++void voice_init(void) {}
++void voice_chime_quake(const char *k, const char *s) { (void)k; (void)s; }
++void voice_chime_userquake(void) {}
++void voice_chime_tsunami(void) {}
++void voice_chime_eew(bool t) { (void)t; }
++void voice_speak_english(const char *t) { (void)t; }
++void voice_guidance_eew(int h, const int *c, int n, bool a, bool b,
++                        bool c2, bool d)
++{ (void)h; (void)c; (void)n; (void)a; (void)b; (void)c2; (void)d; }
++void notify_send(const char *s, const char *b)
++{
++    if (g_notify_n < 4) {
++        snprintf(g_notify_title[g_notify_n], 256, "%s", s ? s : "");
++        snprintf(g_notify_body[g_notify_n], 1024, "%s", b ? b : "");
++    }
++    g_notify_n++;
++}
++bool notify_available(void) { return false; }
++
++static const char *EQ_JSON =
++    "{\"type\":\"earthquake\",\"occurred\":\"3日05時23分頃\","
++    "\"scale\":\"4\",\"epicenter\":\"東京湾\",\"magnitude\":\"4.5\","
++    "\"depth\":\"ごく浅い\",\"tsunami\":\"0\",\"kind\":\"4\","
++    "\"sig_ok\":true,\"lat\":35.7,\"lon\":139.7,"
++    "\"areas\":[{\"name\":\"東京２３区\",\"scale\":\"4\"}],"
++    "\"detail\":\"-東京都,+4,*東京２３区\"}";
++
++static const char *EEW_JSON =
++    "{\"type\":\"eew\",\"hypocenter\":\"千葉\","
++    "\"hyp_code\":763,\"regions\":[\"千葉\",\"東京\"],"
++    "\"codes\":[174,175],\"cancelled\":false,\"test\":false,"
++    "\"follow_up\":false,\"sig_ok\":true}";
++
++/* feed a pipe through on_json_input with the given condition bits */
++static void feed(int rfd, GIOCondition cond)
++{
++    GIOChannel *io = g_io_channel_unix_new(rfd);
++    g_io_channel_set_encoding(io, NULL, NULL);
++    g_io_channel_set_buffered(io, FALSE);
++    on_json_input(io, cond, NULL);
++    g_io_channel_unref(io);
++}
++
++static void feed_sync(int rfd)
++{
++    /* one IN pass: reads what is in the pipe right now */
++    feed(rfd, G_IO_IN);
++}
++
++static void test_r6_drain_reset(void)
++{
++    printf("R6 — HUP drain + accumulator reset\n");
++    int nq0 = st.nquakes;
++
++    int pfd[2];
++    assert(pipe(pfd) == 0);
++
++    /* two complete events, then a PARTIAL line, then the writer dies */
++    dprintf(pfd[1], "%s\n%s\n{\"type\":\"earthqua", EQ_JSON, EQ_JSON);
++    close(pfd[1]);
++
++    int before = st.nquakes;
++    feed(pfd[0], (GIOCondition)(G_IO_IN | G_IO_HUP));
++    CHECK(st.nquakes == before + 2,
++          "R6: HUP delivered both complete events first (old code "
++          "dropped them on the HUP branch)");
++
++    /* new session, same process: a fresh complete line must parse
++     * (a stale partial would splice and break the JSON)           */
++    int pfd2[2];
++    assert(pipe(pfd2) == 0);
++    dprintf(pfd2[1], "%s\n", EQ_JSON);
++    close(pfd2[1]);
++    feed_sync(pfd2[0]);
++    CHECK(st.nquakes == before + 3,
++          "R6: the next session's first line parsed (accumulator was "
++          "reset, not spliced)");
++    close(pfd2[0]);
++    close(pfd[0]);
++    (void)nq0;
++}
++
++static void test_r5_stale_banner(void)
++{
++    printf("R5 — stale EEW banner after child loss\n");
++    dispatch_line(EEW_JSON);
++    while (gtk_events_pending()) gtk_main_iteration();
++    const char *name =
++        gtk_widget_get_name(ui.lb_eew_banner);
++    bool revealed = gtk_revealer_get_reveal_child(
++        GTK_REVEALER(ui.eew_revealer));
++    CHECK(strcmp(name, "eew-banner") == 0 && revealed,
++          "R5: live EEW shows the active red banner");
++
++    st.want_run = true;                 /* user still wants it connected */
++    int pfd[2];
++    assert(pipe(pfd) == 0);
++    close(pfd[1]);                      /* immediate EOF: child gone  */
++    feed(pfd[0], (GIOCondition)(G_IO_IN | G_IO_HUP));
++    while (gtk_events_pending()) gtk_main_iteration();
++
++    CHECK(st.eew_stale, "R5: disconnect flagged the banner stale");
++    CHECK(strcmp(gtk_widget_get_name(ui.lb_eew_banner),
++                 "eew-banner-stale") == 0,
++          "R5: banner switched to the stale CSS class");
++    {
++        const char *txt = gtk_label_get_text(GTK_LABEL(ui.lb_eew_banner));
++        CHECK(strstr(txt, "接続切れ") != NULL || strstr(txt, "DISCONNECTED") != NULL,
++              "R5: banner text carries the explicit stale suffix");
++    }
++    CHECK(gtk_revealer_get_reveal_child(GTK_REVEALER(ui.eew_revealer)),
++          "R5: the record stays visible, but clearly marked");
++
++    /* a new LIVE EEW clears the marking */
++    dispatch_line(EEW_JSON);
++    while (gtk_events_pending()) gtk_main_iteration();
++    CHECK(!st.eew_stale &&
++          strcmp(gtk_widget_get_name(ui.lb_eew_banner), "eew-banner") == 0,
++          "R5: a new live EEW restored the active banner");
++    close(pfd[0]);
++}
++
++static void test_r1_auto_restart(void)
++{
++    printf("R1 — auto-restart gate (Windows MaintainTimer)\n");
++    st.pending_restart = false;
++    st.restarts = 0;
++
++    /* user decision: no restart is scheduled */
++    st.want_run = false;
++    int pfd[2];
++    assert(pipe(pfd) == 0);
++    close(pfd[1]);
++    feed(pfd[0], (GIOCondition)(G_IO_IN | G_IO_HUP));
++    while (gtk_events_pending()) gtk_main_iteration();
++    CHECK(!st.pending_restart && st.restarts == 0,
++          "R1: a user disconnect never schedules a restart");
++    close(pfd[0]);
++
++    /* unexpected exit while wanted: schedule + keep retrying */
++    st.want_run = true;
++    int pfd2[2];
++    assert(pipe(pfd2) == 0);
++    close(pfd2[1]);
++    feed(pfd2[0], (GIOCondition)(G_IO_IN | G_IO_HUP));
++    while (gtk_events_pending()) gtk_main_iteration();
++    CHECK(st.pending_restart && st.restarts == 1,
++          "R1: unexpected exit scheduled the 10 s restart timer");
++
++    /* the tick: cli_start() fails here (no epsp_client binary next to
++     * the probe) — the timer must KEEP TRYING (returns TRUE)         */
++    st.pending_restart = false;         /* consumed by the tick      */
++    gboolean again = restart_timer_cb(NULL);
++    CHECK(again == TRUE && st.pending_restart,
++          "R1: a failed restart keeps the retry timer alive");
++
++    /* user changed their mind mid-retry */
++    st.want_run = false;
++    gboolean again2 = restart_timer_cb(NULL);
++    CHECK(again2 == FALSE && !st.pending_restart,
++          "R1: want_run cleared stops the retry timer for good");
++    close(pfd2[0]);
++
++    st.want_run = false;                /* leave a clean state       */
++    st.pending_restart = false;
++    st.restarts = 0;
++}
++
++static void test_r11_en_toast(void)
++{
++    printf("R11 — English toast intensity notation\n");
++    int save = g_lang;
++    g_lang = LANG_EN;
++    g_notify_n = 0;
++    dispatch_line("{\"type\":\"earthquake\",\"occurred\":\"3日05時23分頃\","
++                  "\"scale\":\"5弱\",\"epicenter\":\"東京湾\",\"magnitude\":\"4.5\","
++                  "\"depth\":\"ごく浅い\",\"tsunami\":\"0\",\"kind\":\"4\","
++                  "\"sig_ok\":true,\"lat\":35.7,\"lon\":139.7,"
++                  "\"areas\":[{\"name\":\"東京２３区\",\"scale\":\"4\"}],"
++                  "\"detail\":\"-東京都,+4,*東京２３区\"}");
++    while (gtk_events_pending()) gtk_main_iteration();
++    CHECK(g_notify_n >= 1 && strstr(g_notify_title[0], "5-") != NULL,
++          "R11: EN toast title uses 5- (was 5弱)");
++    CHECK(g_notify_n >= 1 && strstr(g_notify_title[0], "弱") == NULL,
++          "R11: no Japanese intensity notation left in the EN toast");
++    CHECK(g_notify_n >= 1 && strstr(g_notify_title[0], "5強") == NULL,
++          "R11: 強 never leaks either (by construction)");
++    g_lang = save;
++    g_notify_n = 0;
++}
++
++int main(int argc, char **argv)
++{
++    gtk_init(&argc, &argv);
++    conf_path_init();
++    load_config();
++    load_area_table();
++    map_load();
++    build_ui();
++    apply_language();
++    update_status_widgets();
++
++    test_r6_drain_reset();
++    test_r5_stale_banner();
++    test_r1_auto_restart();
++    test_r11_en_toast();
++
++    if (g_fail) {
++        printf("unit_round10_gui: %d FAILURE(S)\n", g_fail);
++        return 1;
++    }
++    printf("unit_round10_gui: all checks passed\n");
++    return 0;
++}
