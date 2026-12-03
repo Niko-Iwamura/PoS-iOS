@@ -1,0 +1,353 @@
+# P2PQuake Linux Variant v1.2.0
+## Safety-Critical Reliability and EPSP/Windows Compatibility Audit
+
+**Repository:** `Niko-Iwamura/PoS-iOS`  
+**Tested commit:** `89e36fe22759c87f7948f4b347f88b39e064f806`  
+**Release artifact:** `P2PQuake-C-GTK3-1.2.0-linux-x86_64.zip`  
+**Audited implementation:** Linux C/GTK3 client, version `1.2.0`  
+**Audit date:** 2026-12-03  
+**Author:** Manus AI
+
+## Scope and compatibility position
+
+This audit treats the program as an earthquake, tsunami, and EEW information relay that may be used during a life-safety event. It therefore evaluates not only malformed-input handling and cryptographic verification, but also alert availability, latency, stale-state behavior, false alarms, recovery after process failure, and whether the user can tell when an alert channel is unavailable.
+
+This is a **Linux P2PQuake variant**, not an independent protocol. Changes must preserve interoperability with the P2PQuake Windows client and the published Earthquake Peer-to-peer Sharing Protocol (EPSP). The EPSP specification defines the wire format, handshake, hop-count behavior, relay order, protocol time, signatures, message codes, and peer liveness behavior. [1]
+
+Accordingly, this report separates three categories:
+
+1. **Protocol-conformance defects:** behavior that can violate EPSP or break interoperability.
+2. **Windows-parity defects:** behavior that differs from the Windows P2PQuake reference implementation.
+3. **Linux operational-safety defects:** behavior that may be acceptable on the wire but can delay, lose, or misrepresent alerts in the Linux client.
+
+A compatibility requirement does not remove the need for bounded latency, visible degraded-state reporting, or recovery behavior. Where the EPSP specification requires a behavior, the implementation should preserve it while isolating the safety impact through queueing, timeouts, or independent processing paths.
+
+## Tested evidence
+
+The following checks were run against the extracted v1.2.0 source tree after installing the documented Linux build dependencies:
+
+- Clean client and GTK3 GUI rebuild with GCC.
+- Client cryptographic and parser self-test.
+- GUI self-test under Xvfb.
+- Full `tests/run_tests.sh` suite.
+- ASan/UBSan fake-network tests.
+- Forged 551, 552, 555, and 561 packet tests.
+- Expired and malformed expiry tests.
+- NaN, infinite, and out-of-range coordinate tests.
+- Protocol-version, handshake, relay, duplicate-IP, and reserved-code tests.
+- Round-5, round-7, and round-9 regression tests.
+- GUI demo screenshot generation.
+- Short-duration live-network client run.
+
+The supplied suite completed with:
+
+```text
+ALL TESTS PASSED
+```
+
+That result is meaningful for the cases it covers. It does not demonstrate safe alert availability during GUI stalls, pipe backpressure, slow peers, peer loss, process crashes, stale state, or audio failure. Those conditions were reviewed separately below.
+
+## Release-blocking findings
+
+### R1. Unexpected client exit leaves the GUI disconnected indefinitely
+
+**Severity:** High  
+**Category:** Linux operational safety  
+**Evidence:** `epsp_gui.c:2786-2812`
+
+When the child client reaches HUP, ERR, or EOF, the GUI marks it as stopped and removes the input watch. It does not automatically restart the client or enter a bounded retry loop.
+
+**Failure scenario:** The client exits because of a transient failure, external signal, fatal allocation failure, or an unhandled runtime condition. The GUI remains open, but it receives no further alerts until a user notices the disconnected state and manually reconnects.
+
+**Safety impact:** The user can mistake an open GUI for an active alert receiver. This is an alert-availability failure, not an EPSP wire-format issue.
+
+**Required behavior:** Preserve the normal user-controlled disconnect behavior, but distinguish it from unexpected process termination. For unexpected termination, show a persistent failure state and restart with bounded exponential backoff, with a maximum reconnect interval and a visible retry status.
+
+**Missing test:** Kill the child after a successful join and assert automatic restart, parser reset, and recovery of alert reception.
+
+### R2. Ordinary peer loss can leave the client without a peer path for minutes
+
+**Severity:** High  
+**Category:** Linux operational safety  
+**Evidence:** `epsp_client.c:1420-1479`, server echo scheduling around `epsp_client.c:3032-3041`
+
+The client removes failed peer connections, but ordinary peer replacement is attempted during a later server-echo cycle. That cycle is intentionally measured in minutes to match EPSP liveness behavior.
+
+The EPSP specification requires peer echo requests roughly every 2–5 minutes and disconnection after an unanswered echo in the 10–30 second range. [1] That behavior should remain compatible. However, the Linux client also needs a separate replacement path after an actual peer failure; it should not wait for the next routine server echo before restoring redundancy.
+
+**Failure scenario:** All active peers disappear during an earthquake. The process remains alive but cannot receive or relay new alerts until the next replacement opportunity.
+
+**Safety impact:** The application may appear nominal while being operationally disconnected.
+
+**Required behavior:** Keep EPSP echo timing unchanged, but trigger a separate bounded peer-replacement worker immediately after a peer is removed. Expose current peer-path health in the GUI.
+
+**Missing test:** Admit peers, kill all of them, and assert that replacement starts within a defined maximum interval.
+
+### R3. Blocking GUI JSON output can delay or lose alerts under load
+
+**Severity:** High  
+**Category:** Linux operational safety  
+**Evidence:** `epsp_util.c:993-1039`, `epsp_gui.c:2798-2818`
+
+The client emits JSON synchronously to the GUI pipe. The pipe is blocking, and the GUI drains and dispatches it on the GTK main thread. A slow GUI, rendering stall, or burst of events can fill the pipe. The client’s network reader can then block while emitting an event and stop reading its source connection.
+
+**Failure scenario:** A burst of valid 551/552/561 messages or a temporarily stalled GTK loop fills the pipe. Upstream TCP buffers then fill, so valid alerts are delayed or lost.
+
+**Safety impact:** Alert latency and delivery are unbounded under load.
+
+**Compatibility-preserving fix:** Keep the JSON event format unchanged, but insert a bounded producer/consumer queue. The network reader should enqueue a complete event and remain able to process network traffic. If the queue is full, the client must enter an explicit degraded mode and log a measurable event-loss condition rather than silently blocking.
+
+**Missing test:** Stall the GUI reader, flood valid events, and measure the time from packet receipt to local alert presentation. Define and enforce a maximum acceptable latency.
+
+### R4. Synchronous relay writes can delay local alert processing
+
+**Severity:** High  
+**Category:** Linux operational safety with protocol-conformance implications  
+**Evidence:** `epsp_client.c:2825-2827`, `epsp_client.c:1601-1623`, `epsp_util.c:355-387`
+
+The EPSP specification explicitly requires duplicate detection followed by relay to other peers before local verification and processing. [1] The current implementation follows that required order. The concern is not that the order is wrong; it is that relay sends are synchronous and can block the reader thread on a slow peer.
+
+**Failure scenario:** A connected peer stops reading while its TCP session remains open. A valid alert arrives and the client blocks while relaying to that peer before it performs local verification and presentation. Multiple slow peers can create a large cumulative delay.
+
+**Safety impact:** Correct EPSP relay ordering is preserved, but the local warning can be delayed by remote backpressure.
+
+**Compatibility-preserving fix:** Preserve the logical order—deduplicate, enqueue relay, then verify/process locally—but make relay enqueue nonblocking. Use per-peer bounded relay queues and short write deadlines. A slow peer should be dropped or marked unhealthy rather than blocking local alert handling.
+
+**Missing test:** Create an admitted peer that stops reading, fill its send buffer, inject a valid alert, and assert local presentation latency.
+
+### R5. The active EEW banner can remain indefinitely after disconnect
+
+**Severity:** High  
+**Category:** Linux operational safety  
+**Evidence:** `epsp_gui.c:2405-2431`, `epsp_gui.c:2786-2812`
+
+The EEW banner is derived from the newest stored live EEW. On HUP, ERR, EOF, or manual client termination, the GUI clears connection state but does not clear or expire the banner.
+
+**Failure scenario:** A verified EEW appears, then network connectivity or the client process fails before a cancellation arrives. The GUI continues to display an active emergency banner even though it cannot receive updates.
+
+**Safety impact:** The display becomes stale without a clear indication. Users may either act on obsolete information or fail to realize that the client is no longer receiving live alerts.
+
+**Required behavior:** Preserve the live banner semantics while connected, but show a prominent stale/disconnected state after client loss. Add an age-based expiry or stale marker based on the event time and receipt time. Do not silently leave an active-looking banner indefinitely.
+
+**Missing test:** Display a live EEW, close the child pipe without a cancellation, and assert that the banner becomes stale or is cleared.
+
+### R6. HUP/EOF handling can discard pending events and reuse stale parser state
+
+**Severity:** High  
+**Category:** Linux operational safety  
+**Evidence:** `epsp_gui.c:2783-2793`, `epsp_gui.c:2804-2812`
+
+The JSON accumulator and parser state are function-static. On HUP or ERR, the callback returns immediately without draining readable bytes. The accumulator state is not explicitly reset before a new child session.
+
+**Failure scenario:** The child writes a final alert and closes before GTK processes the pipe. The callback sees HUP first and drops the pending alert. If a prior child ended with a partial JSON line, that prefix may be combined with the next child’s first line and cause the next event to be discarded or misparsed.
+
+**Required behavior:** On HUP, drain all readable bytes before treating the session as closed. Then discard any incomplete final line, reset the accumulator, and initialize a fresh parser for the next child.
+
+**Missing test:** Test a complete JSON event followed immediately by EOF, a partial JSON line followed by EOF, and parser reuse after child restart.
+
+## High-severity false-alarm finding
+
+### R7. Verified tsunami cancellation still triggers the tsunami chime
+
+**Severity:** High for user safety; protocol compatibility classification is separate  
+**Category:** Windows-parity policy versus Linux safety policy  
+**Evidence:** `epsp_client.c:1905-1908`, `epsp_gui.c:2387-2393`
+
+The implementation intentionally plays the tsunami chime for every verified 552, including a `解除` cancellation. The source comments identify this as Windows parity and say that the earlier “good news must not ring” behavior was an implementation-specific rule.
+
+This is therefore **not automatically an EPSP conformance defect**. EPSP defines the 552 message and its signed validity, but does not dictate the Linux audio policy for a valid cancellation. [1]
+
+It is nevertheless a safety-critical UX risk. A cancellation should not sound identical to a new active tsunami warning unless the Windows reference behavior is a hard compatibility requirement and the UI clearly distinguishes the sound.
+
+**Recommended resolution:** Confirm the intended Windows behavior against the target reference version. If strict audio parity is mandatory, retain the chime but use a distinct cancellation sound and add an explicit visible cancellation announcement. If safety-oriented Linux behavior is preferred, suppress the active-warning chime for cancellation while preserving the signed 552, toast, history, and relay behavior.
+
+**Missing test:** Assert the selected policy explicitly. The current tests check cancellation text and flags but do not assert cancellation audio behavior.
+
+## Other important findings
+
+### R8. Slowloris input can exhaust peer reader slots
+
+**Severity:** High under adversarial network conditions  
+**Evidence:** `epsp_util.c:390-432`, `epsp_client.c:244-307`
+
+`conn_recv_line()` restarts the full poll timeout after each partial read. An admitted peer can send a byte just before each timeout and keep its reader thread occupied indefinitely. Enough such peers can consume the `MAX_PEERS` capacity and prevent healthy peers from being admitted.
+
+This does not violate the basic EPSP line format, but it is a robustness weakness. Add an overall inter-line deadline, or a maximum time from first byte to complete CRLF-terminated line, while retaining the protocol’s normal quiet-peer behavior.
+
+### R9. Audio failure is silent
+
+**Severity:** Medium  
+**Evidence:** `epsp_voice.c` playback helpers and `voice_available()`
+
+Missing or corrupt clips, decoder failure, player failure, and audio-output failure are not surfaced as a visible operational fault. A user can see the event and assume the audible alert channel is working when it is not.
+
+Add an audio-health indicator and a one-time visible warning when a required playback path fails. Do not change the wire protocol or Windows-compatible event semantics.
+
+### R10. Malformed but cryptographically valid userquake area values can surface
+
+**Severity:** Medium  
+**Evidence:** `epsp_client.c:2674-2680`, `epsp_util.c:885-903`
+
+The signed 555 path extracts the area suffix with `atoi()` without strict full-field validation. Values such as `901junk`, `-1`, or an oversized number can pass signature verification and appear as an invalid or fallback location.
+
+The EPSP specification identifies the userquake payload as a unique value and area code and recommends aggregation before display because userquake reports can contain many false reports. [1] Validate the entire area field, enforce the valid EPSP area-code set, and reject malformed signed payloads before aggregation or presentation.
+
+### R11. English desktop notifications can show Japanese intensity notation
+
+**Severity:** Medium  
+**Evidence:** `epsp_gui.c:1980-2022`
+
+The English toast title and body use raw intensity values instead of the existing English display conversion. Values such as `5弱` and `6強` may therefore appear in English notifications.
+
+This is not an EPSP wire issue. It is a presentation defect in a high-stress channel. Add tests for English notifications covering every intensity notation.
+
+### R12. Notification-channel failure and all-disabled states are silent
+
+**Severity:** Medium  
+**Evidence:** `epsp_gui.c:1937-1944`, `epsp_voice.c:198-222`
+
+Users can disable display, desktop notification, and sound channels. `notify-send` may also be unavailable. The client does not clearly indicate that no active alert channel remains.
+
+This is a user-configuration concern rather than a protocol defect, but safety-oriented software should make this state prominent and require deliberate acknowledgement when all channels are disabled.
+
+### R13. Visual QA is not enforced by the automated suite
+
+**Severity:** Low to medium  
+**Evidence:** demo/screenshot code around `epsp_gui.c:4845-4878`; test scripts
+
+The repository includes screenshots and documents visual verification, but the automated suite does not assert screenshot content, stale-banner cleanup, minimized-window attention behavior, or tsunami cancellation audio.
+
+Add deterministic Xvfb tests that inspect widget state and, where appropriate, pixel output. Keep these tests supplemental to behavior-level assertions.
+
+## EPSP and Windows compatibility assessment
+
+### Behaviors that should remain unchanged for EPSP compliance
+
+The following implementation choices align with the published protocol and should not be “fixed” by changing the wire behavior:
+
+- CRLF-framed three-field messages using code, hop count, and data.
+- IPv4 TCP peer/server communication.
+- Incrementing hop count during relay and enforcing the protocol relay limit.
+- Duplicate detection before signature verification and relay of new messages.
+- Relaying reserved code ranges rather than silently dropping them.
+- Protocol-time expiry checks using server-supplied protocol time.
+- Server-signed 551, 552, and 561 verification.
+- User-signed 555 key-proof and data-signature verification.
+- Peer echo behavior and the 10–30 second unanswered-echo removal window.
+- The EPSP-defined RSA/SHA-1 compatibility algorithms and key formats, unless the protocol itself is versioned.
+
+The Linux reliability fixes proposed in this report should be implemented around these behaviors, not by changing the on-wire contract.
+
+## Official EPSP conformance comparison
+
+This section compares the implementation against the actual EPSP 0.38 text, not merely against the regression suite. Clause ranges below refer to the extracted official specification and are linked by reference [1]. Status meanings are: **conforming** (the reviewed path implements the stated rule), **partial** (the normal path is compatible but an edge, failure, or validation requirement is incomplete), **nonconforming** (the implementation contradicts the stated rule), and **not verified** (the available source/tests were insufficient to claim compliance).
+
+### Basic framing and transport — EPSP §§Basic specification (lines 148–159), code table (211–352)
+
+| EPSP requirement | Implementation evidence | Status | Practical impact |
+|---|---|---|---|
+| IPv4 TCP; records are `three-digit code SP hop-count SP data CRLF`; server starts at hop 1 and relays increment hop count. | `epsp_client.c` uses TCP and the shared line/framing helpers; relay path at `1601–1624` increments hop count and applies the configured limit. | **Conforming in reviewed paths** | Preserves Windows interoperability. |
+| The published transport is IPv4. | Outbound server/peer sockets use AF_INET, but inbound address extraction contains an AF_INET6 branch. | **Partial** | Accidental IPv6 admission can create an address-identity policy that is not defined by EPSP; explicitly reject or fully test IPv6. |
+| Relay only while hop count is within the EPSP limit, stated as `max(sqrt(total peers), 10)`. | Relay-limit calculation and hop increment are at `1601–1624`; only verified 561 network-size data changes the peer-count input (`1987–1994`). | **Conforming, with dependency** | A malformed/untrusted peer-count update must not change the relay limit; the source gates this on verified 561. |
+| Maximum line length and CRLF framing must be enforced. | `conn_recv_line()` bounds the line, but its poll timeout restarts after each partial read (`epsp_util.c:390–432`). | **Partial** | A trickle sender can occupy a peer slot indefinitely; this is an availability risk even though the wire grammar is correct. |
+
+### Server connection and join — EPSP §§1–8 (lines 367–489)
+
+| EPSP requirement | Implementation evidence | Status | Practical impact |
+|---|---|---|---|
+| Select a server randomly on each connection; if connection times out, select another and retry. The specification permits a 2–3 s timeout (lines 376–387). | `connect_server()` shuffles the configured directory, walks all entries, then fallback; it uses a 6 s connect timeout (`epsp_client.c:728–750`). | **Conforming in retry policy; partial in timing** | The longer timeout can delay recovery during an outage, but is not itself an interoperability failure. |
+| A server may disconnect a second session from one IP or a session older than 60 s (lines 385–389). | The source has reconnect/error handling, but no explicit 60-second join-session watchdog was established in the reviewed path. | **Not verified** | A client that stalls during join may not fail over promptly; add a test for a server that accepts TCP but withholds the next EPSP response. |
+| Respond 211 with 131 containing complete `x.xx:software:name`; reject incompatible server with 192 or stop on 292 (lines 393–407). | Greeting path at `768–819` sends 131, handles 212/192/292. `proto_version_num()` at `482–493` accepts numeric prefixes with trailing junk. | **Partial** | `0.30junk` can pass version validation and weaken protocol-state decisions; require full-token parsing. |
+| Join sequence: 113/233, 114/234, 115/235, 155, 116/236, optional 117/237, 127/247, 118/238, then 119/239 (lines 411–489). | Implemented at `991–1323`; periodic refresh and close paths at `1332–1502`. | **Conforming in normal path** | The expected Windows/EPSP join order is present. The 116 payload must continue to preserve peer ID, port, area, current connections, and maximum connections. |
+| 155 reports only the IDs of newly connected peers; 116 includes maximum accepted connections (lines 427–448). | The source constructs 155 from newly admitted peers and carries the configured maximum in the 116 payload; this was covered by round-9 tests. | **Conforming in reviewed path** | Incorrect fields would cause server peer-topology errors; retain these regression tests. |
+| All applicable server errors must be handled, including 291, 292, 293, 295, 298, and 299. | The source explicitly handles several errors, including 292/295/299; complete distinct handling of 291, 293, and 298 was not demonstrated by source review/tests. | **Partial / not fully verified** | Unknown errors must not be treated as successful join or silently loop; log code, close safely, and select a new server where EPSP requires it. |
+| Protocol time is obtained from 238 in `YYYY/MM/DD HH-MM-SS` form (lines 473–480). | 118/238 is implemented and the synchronized protocol clock is used for expiry decisions. | **Conforming in reviewed path** | Correct expiry depends on retaining a health state when the server time source is lost. |
+| Normal server close is 119 followed by 239; termination uses 128 followed by 248, with 293/299 tolerated as specified (lines 484–489 and 558–593). | 119/239 appears in the normal close path; `epsp_client.c:1548–1564` sends 128. A complete assertion of 248 handling and the specified 293/299 termination branches was not found in the regression evidence. | **Partial** | Graceful shutdown may leave server-side state until timeout; add packet-level tests for 128/248, 293, and 299. |
+
+### Server echo and key renewal — EPSP §periodic echo (lines 493–554)
+
+| EPSP requirement | Implementation evidence | Status | Practical impact |
+|---|---|---|---|
+| Send 123 approximately every 10 minutes; server considers a peer down after 30 minutes without echo (lines 493–519). | `echo_timer_thread()` uses `ECHO_INTERVAL ±30 s` (`epsp_client.c:3032–3041`); `epsp_common.h:48` defines `ECHO_INTERVAL` as 600 seconds, and 123/243 plus 299 are handled at `1332–1502`. | **Conforming in reviewed path** | The protocol timing should not be shortened in a way that changes server expectations; local peer replacement should be separate from server echo. |
+| Renew keys with 124/244 when appropriate; 295 means retry at a later echo (lines 523–532). | 124/244 handling and 295 retry logic are present in `1332–1502`. | **Conforming in reviewed path** | Retains signed 555 capability after key expiry. |
+| On peer growth, avoid duplicate ID/IP sessions and send 155 only for new peers (lines 536–543). | Duplicate-IP/ID admission and 155 notification are implemented and tested. | **Conforming in reviewed path** | Prevents duplicate topology entries and relay loops. |
+
+### Peer system communication — EPSP §§1–5 (lines 597–672)
+
+| EPSP requirement | Implementation evidence | Status | Practical impact |
+|---|---|---|---|
+| Accept peers promptly when capacity exists and reject duplicate IP/ID sessions (lines 601–628). | Acceptor and handshake paths are at `244–604`; duplicate checks are exercised by the regression suite. | **Conforming in reviewed path; partial under exhaustion** | Detached handshake readers and slowloris input can consume capacity before healthy peers are admitted. |
+| Handshake is 614/634 followed by 612/632; incompatible versions receive 694 (lines 609–628). | `epsp_client.c:505–604` and `244–307` implement both directions, 694, and ID checks. | **Conforming in normal path; partial validation** | Full-token version parsing remains necessary to prevent malformed version acceptance. |
+| Send 611 every 2–5 minutes; remove a peer after no 631 within 10–30 seconds (lines 632–640). | Peer echo and removal are implemented in the peer maintenance paths and passed tests. | **Conforming in liveness rule** | This does not guarantee fast replacement after loss; R2 remains a Linux availability finding. |
+| Full 615/635 investigation support is optional, but every received investigation message must be relayed (lines 643–665). | Full investigation state-machine compliance was not established from source/tests. | **Not verified** | A client may remain interoperable for ordinary alerts but fail network-topology diagnostics or violate the mandatory relay part. Add explicit 615 and 635 relay tests. |
+| Reserved 620–629 and 640–649 messages must be processed by duplicate/relay rules (lines 668–670). | Reserved-code tests and relay dispatch are present. | **Conforming in reviewed path** | Preserves forward compatibility with future Windows/EPSP extensions. |
+
+### Data relay and cryptography — EPSP §§data communication (lines 674–701)
+
+| EPSP requirement | Implementation evidence | Status | Practical impact |
+|---|---|---|---|
+| Compare duplicate data before verification; for new data, immediately relay to every peer except source and increment hop count (lines 678–686). | `epsp_client.c:2811–2899` performs dedupe and relay-first dispatch; relay implementation is `1601–1624`. | **Conforming logically; partial operationally** | Synchronous writes can block local verification/presentation behind a slow peer. Replace writes with bounded per-peer queues without changing ordering. |
+| Verify server data signature over expiry plus MD5 of the specified canonical payload, then check expiry (lines 690–701). | 551/552/561 verification and expiry dispatch are implemented at `2811–2899`; cryptographic helpers are in `epsp_verify.c`. | **Conforming in reviewed normal paths** | Structural parsing must remain separate from cryptographic validity. |
+
+### 551, 552, 561, and 555 semantics — EPSP data clauses (lines 703–825)
+
+| EPSP requirement | Implementation evidence | Status | Practical impact |
+|---|---|---|---|
+| 551 is signed summary+detail; summary fields and free detail markers (`-`, `+`, `*`, `=`) must be accepted, including empty fields and `&newline;` (lines 703–722). | 551 parser/dispatch is at `2811–2889`; malformed and forged tests passed. Exact acceptance of every free-appendix marker and empty-field variant was not exhaustively tested. | **Partial** | Overly strict parsing can drop valid JMA information; overly loose parsing can misdisplay signed text. Add fixture tests for each official form. |
+| 552 is signed tsunami detail; `-` identifies warning class, `+`/`*` areas, `*` means imminent arrival, and cancellation is literal `解除` (lines 726–736). | 552 parsing and cancellation state are implemented; cancellation intentionally plays the tsunami chime (`epsp_gui.c:2387–2393`). | **Conforming wire semantics; Windows/Linux policy decision for audio** | A cancellation must be visibly distinct from an active warning; see R7. |
+| 561 area counts use semicolon-separated `area,count`; 950/951 represent EEW test signaling; 952–955 and 721–899/160–399 encode partial EEW variants; the specification says this is simple relay and is not recommended as an official warning source (lines 740–764). | 561 parsing and special-code handling are at `1987–2127` and `2884–2892`; only verified packets may affect alarm/relay-limit state. | **Conforming in reviewed interpretation** | The UI and documentation must keep 561 supplementary; it must not be represented as a replacement for official JMA/municipal warning channels. |
+| 555 contains signature, expiry, public key, key signature, key expiry, and `unique,area`; verification uses server-issued key material and protocol time (lines 768–804, 816–825). | Parsing, key-proof/data-signature verification, expiry, and aggregation are at `2657–2807`; send construction is `2939–2983`. | **Conforming cryptographically; partial structurally** | Area is extracted with `atoi()` (`2674–2680`), so a signed value such as `901junk` is not rejected as malformed. Validate the complete field and official area-code domain before aggregation. |
+| Individual 555 reports may be false; implementations should aggregate/threshold rather than immediately display one report (lines 808–825). | Duplicate-key interval and aggregation are implemented in the 555 evaluation path. | **Conforming in safety intent** | Preserve thresholding and test that one authenticated userquake cannot become an immediate public warning. |
+
+### Conformance summary
+
+The reviewed implementation is broadly wire-compatible on the normal EPSP server join, peer handshake, peer echo, signed-message, duplicate/relay, reserved-code, and protocol-time paths. The specific protocol gaps or unresolved points are: permissive complete-token version parsing; incomplete evidence for all server error and 128/248 termination branches; unverified mandatory relay handling for received 615/635 messages; incomplete exhaustive 551 free-appendix fixtures; and incomplete structural validation of signed 555 area fields.
+
+The most serious life-safety findings remain outside the ordinary wire contract: no automatic recovery after an unexpected GUI child exit, slow peer-path replacement, blocking GUI and relay paths, stale EEW banners after disconnect, parser state reuse across HUP/EOF, and silent audio/notification failure. These should be fixed around the compatible wire implementation rather than by changing EPSP message formats or relay ordering.
+
+### Behaviors that require explicit Windows-parity decisions
+
+Some policies are not fully determined by the wire specification:
+
+- Whether a verified tsunami cancellation uses the active tsunami chime.
+- Whether a cancelled EEW is shown as a history row and/or toast.
+- Exact window activation and selection behavior.
+- Notification text, language conversion, and sound mapping.
+- Whether a disconnected active banner remains visible, becomes stale, or is cleared.
+- Automatic restart after an unexpected child-process exit.
+
+For each of these, the project should record the target Windows reference version and add a parity test. If Windows behavior conflicts with Linux safety goals, the difference should be documented as an intentional platform policy rather than presented as a protocol requirement.
+
+### Important EPSP limitation for safety claims
+
+The official EPSP specification describes 561 as a simple transmission mechanism for EEW information and states that its use as an official EEW warning is not recommended. [1] P2PQuake should therefore be presented as a supplementary relay and information client, not as a replacement for official JMA or municipal emergency-warning channels.
+
+## Recommended priority order
+
+1. Prevent GUI/client silent disconnection: automatic restart, persistent failure state, and recovery tests.
+2. Remove blocking alert-path coupling: bounded GUI event queue and asynchronous relay queues.
+3. Clear or mark live banners stale after disconnect and missed updates.
+4. Drain and reset the GUI parser correctly across HUP/EOF and child restarts.
+5. Resolve and test the tsunami-cancellation audio policy against the target Windows version.
+6. Add slowloris, slow-reader, pipe-flood, peer-loss, child-crash, stale-banner, and audio-failure tests.
+7. Strictly validate signed payload structure, especially 555 area codes.
+8. Add visible health indicators for network, GUI child, audio, desktop notifications, and overall alert-channel availability.
+9. Add explicit compatibility tests against the selected Windows P2PQuake reference behavior.
+
+## Final classification
+
+The v1.2.0 Linux client has good coverage for malformed packets, forged signatures, protocol handshakes, duplicate handling, coordinate sanitization, and several historical regressions. The passing suite should be retained.
+
+It should not yet be classified as a dependable life-safety warning system. The highest risks are operational: silent GUI disconnection, slow recovery after peer loss, blocking event and relay paths, stale EEW display state, and incomplete testing of failure-mode behavior.
+
+The correct product classification at this revision is:
+
+> **Experimental Linux P2PQuake-compatible relay/client. Suitable for interoperability testing and supplementary awareness, but not for sole reliance during life-safety events.**
+
+## References
+
+[1]: https://p2pquake.github.io/epsp-specifications/epsp-specifications.html "Earthquake Peer-to-peer Sharing Protocol specification"
+
+[2]: https://github.com/p2pquake/epsp-specifications "P2PQuake EPSP specifications repository"
+
+[3]: https://github.com/Niko-Iwamura/PoS-iOS/commit/89e36fe22759c87f7948f4b347f88b39e064f806 "Niko-Iwamura PoS-iOS latest audited commit"
