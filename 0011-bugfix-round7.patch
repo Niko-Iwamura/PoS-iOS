@@ -1,0 +1,1916 @@
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/README-C.md b/README-C.md
+--- a/README-C.md	2026-12-02 10:10:33.000000000 +0000
++++ b/README-C.md	2026-12-03 03:44:42.475988628 +0000
+@@ -1,6 +1,6 @@
+ # EPSP Linux Client — C edition with GTK3 GUI (`c/`)
+ 
+-**v1.1.8 ready-to-deploy build (2026-12-02)** — ships prebuilt linux-x86_64
++**v1.1.9 ready-to-deploy build (2026-12-03)** — ships prebuilt linux-x86_64
+ binaries plus everything they need at runtime (map, areas CSV, chimes,
+ voice clips); if your glibc is older than 2.38, `make` rebuilds from the
+ included sources in seconds.
+@@ -43,6 +43,36 @@
+ 接続先 buttons in the top bar, and the same status-bar items (接続総数 /
+ 自ピアとの接続数 / ポート / 鍵の状態) at the bottom.
+ 
++## What's new in v1.1.9
++
++* **Round-7 bug-list fixes** (full details in `docs/FIXES-1.1.9.md`, delta
++  in `patches/0011-bugfix-round7.patch` against v1.1.8):
++  * **History backfill order/cap fixed** — the list is now newest-first
++    exactly like Windows `ReadAndAddHistories` (was inverted/scrambled),
++    the 100-row cap keeps the NEWEST rows, and records are no longer
++    truncated at 8 KB (a real 124-point quake keeps all 124 points).
++  * **Userquake evaluation is O(n) per report** instead of cubic —
++    20000 reports evaluate in ~1 ms; proven equivalent to the old
++    engine by a 4000-scenario differential test (0 mismatches) and
++    capped at 20000 reports per episode.
++  * **Reporter identity is key-length independent** (SHA-256 of the full
++    wire key) — the 多重発信 guard can no longer collapse or truncate
++    identities, closing the round-6 N1 bug class for good.
++  * **Quake chime gate matches Windows**: below MinScale there is no
++    sound at all; the clip mapping uses the fixed Windows thresholds.
++  * **A backfilled EEW can never raise the live alert banner**; the
++    selection is no longer yanked to the userquake view; backfilled
++    rows get the Windows display normalisations; a failed backfill
++    retries on the next join; after a ≥ 30 min disconnect the history
++    is re-read (Windows `DisconnectionComplement`).
++  * **Memory safety**: `jget_str()` no longer reads past the buffer on a
++    truncated `\uXXXX` escape (ASan-verified); oversized JSON lines are
++    discarded whole instead of being parsed mid-line; the backfill
++    issue-object scan stays inside the object.
++  * **Test suite**: 63 checks (round-7 regression wired in), the
++    hermetic client runs with stdin redirected (TTY-robust), and
++    `probe_backfill`'s documented build line links.
++
+ ## What's new in v1.1.8
+ 
+ * **Windows-parity pass 2** (full details in `docs/FIXES-1.1.8.md`, delta
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/VERSION b/VERSION
+--- a/VERSION	2026-12-02 10:10:33.000000000 +0000
++++ b/VERSION	2026-12-03 03:37:02.395630690 +0000
+@@ -1 +1 @@
+-1.1.8
++1.1.9
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/docs/FIXES-1.1.9.md b/docs/FIXES-1.1.9.md
+--- a/docs/FIXES-1.1.9.md	1970-01-01 00:00:00.000000000 +0000
++++ b/docs/FIXES-1.1.9.md	2026-12-03 03:40:27.074688111 +0000
+@@ -0,0 +1,184 @@
++# Fix report — v1.1.9 (round 9: round-7 bug list)
++
++Date: 2026-12-03
++Base: v1.1.8 (`P2PQuake-C-GTK3-1.1.8-linux-x86_64.zip`, repo commit
++`28a55ec` / `1-1-8.7z`).
++
++Scope: every finding of the round-7 audit (`BUG-LIST-1.1.8.md`, R7-1…
++R7-14) plus the two test-suite nits.  The fix started from the
++mid-work `TMP.7z` workspace (commits `e9840f0`/`0e8a05f`), was
++completed (missing test runner, unfinished users-count fix, dead
++exploratory block) and fully re-verified.
++
++Legend: `[T]` = covered by `tests/run_tests.sh` (now 63 checks),
++`[M]` = measured by a probe, `[R]` = reference-verified
++(epsp-peer-cs), `[L]` = verified against live `api.p2pquake.net` data.
++
++---
++
++## 1. R7-1 — History backfill order and cap  [T][L]
++
++`backfill_apply()` walked each fetched page back-to-front and appended
++at the end of the record arrays, so the history list came out inverted
++and scrambled, and the 100-row cap kept the wrong subset.
++
++Fix: `backfill_ingest()` (split out of `backfill_apply` for
++testability) walks the five pages in **fetch order** and the records
++inside each page in array order — the API is already newest-first —
++appending below any live rows.  The result matches Windows
++`ReadAndAddHistories` (`items.Reverse()` + `Insert(0)`): newest at
++index 0, strictly descending, cap keeps the newest 100.
++
++Verified with a synthetic two-page episode (8 records, newest-first
++assert) and 120 records → capped at the newest 100.
++
++## 2. R7-2 — Quake chime: gate and mapping are now separate  [T][R]
++
++Below MinScale the GUI rang `P2PQ_Snd1` for intensity 1/2 quakes.
++Windows `SoundPlayer` returns **before** `calcSoundType` when
++`scale < MinScale` (no sound at all), and the clip mapping uses fixed
++thresholds (≥55 Snd4, ≥45 Snd3, ≥30 Snd2, else Snd1; Foreign → Snd0).
++
++Fix: new `quake_sound_index()` ports the two decisions exactly:
++silent for kind 0/2/unknown, the MinScale gate first (遠地 exempt),
++then the fixed mapping.  All 16 gate/mapping combinations are asserted
++in `tests/unit_round7_gui.c`.
++
++## 3. R7-3 — Userquake evaluation is now O(n) per report  [T][M]
++
++`uq_eval_locked()` re-evaluated every prefix with per-report inner
++scans: O(n³) per report (quartic per episode), on the reader thread
++under `uq_mx` — 170 ms per report at n=800, minutes for a real
++episode.
++
++Fix: `uq_best_level()` evaluates **all prefixes in one pass** with
++incremental per-area / per-region counters (the level of a prefix can
++only grow, so the running max is exact; early-exit at level 4).
++`uq_calc_area_confidences()` was rewritten the same way (per-area
++count table, incremental bounding box for the ±35/±45 proximity rule,
++prefecture/region aggregate tables computed once).  The per-prefix
++`uq_calc_confidence()` is kept as the reference for tests.
++
++* Equivalence: the `uqdiff` differential harness (4000 randomized
++  scenarios: random peer dictionaries, bursty report streams, 9xx
++  areas, absent areas) — **0 mismatches**, both for the best level and
++  for the full area-confidence result set.
++* Speed: 800 reports 86.7 ms → **0.067 ms**; 3000 reports 0.175 ms;
++  20000 reports 1.1 ms (was: minutes).
++* The report array is now capped at `UQ_MAX_REPORTS` (20000).
++
++## 4. R7-4 — Backfilled EEW no longer raises the live banner  [T]
++
++`eew_rec_t` gains a `live` flag: set only by the live stream
++(`on_eew`), never by `backfill_eew()`.  `eew_apply()` shows the banner
++only for a live newest EEW.  A stale API EEW still appears in the
++history list (with its time) but can never pop the red alert banner on
++a re-render.
++
++## 5. R7-5 — 9611 backfill: the first area keeps its code  [T][L]
++
++`p += 19` stopped ON the outer `{` of `area_confidences`, so the first
++iteration's key search degenerated and stored `code = -1`.  Now
++`p += 20` (past the brace).  Verified against a live 9611 record
++(18 non-empty areas, first key "115" — parsed, not -1).
++
++## 6. R7-6 — Backfill no longer truncates records at 8 KB  [T][L]
++
++`json_next_object_range()` returns the record's exact content span;
++`backfill_ingest()` copies it into an exact-size heap buffer.  The
++fixed 8192-byte `obj` (which cut a real 124-point 551 to 102 areas)
++is gone; the bounded `json_next_object()` wrapper remains for tests.
++Verified with a live 124-point record: **124 points kept**.
++
++## 7. R7-7 — Windows display normalisations for backfilled rows  [T]
++
++`backfill_quake()` now blanks Depth/Magnitude for ScalePrompt rows,
++shows "3以上" for Destination rows, and formats occurred as
++`d日HH時mm分` (no 頃) — exactly the `ReadAndAddHistories` behaviour.
++
++## 8. R7-8 — issue-object scan stays inside the object  [T]
++
++The issue-type copy now spans exactly the object's content (first byte
++after `{` up to its matching `}`); the old copy ran 6 bytes past the
++brace.  The leftover no-ops (top-level `type` read, `(void)is`) are
++gone.  The unit test builds a 551 with `issue` as the LAST member so
++an over-read would run past the record end — ASan-clean.
++
++## 9. R7-9 — Failed backfill retries on the next join  [T]
++
++`backfill_ingest()` reports how many pages were JSON arrays;
++`st.backfilled` is set only when at least one page succeeded.  Offline
++/ no curl ⇒ "history backfill failed (will retry on next join)".
++Bonus (Windows `DisconnectionComplement`): after a disconnect of
++≥ 30 min the next join clears the record arrays and re-backfills.
++
++## 10. R7-10 — No aggregation before an area-peer dictionary exists  [T][R]
++
++Both `on_userquake()` and `send_userquake()` now gate the local
++aggregation on `cs->ap_n > 0` as well as `area_pos_find()` — the
++Windows `MediatorContext` gate
++(`if (areaPeerDictionary != null)`).  The raw event is still emitted
++(and now correctly counts the reporter, see §12).
++
++## 11. R7-11 — Selection no longer yanked to the userquake view  [T]
++
++`on_userquake_eval()` calls `select_hist(SEL_UQ)` only when the user
++is already on the userquake view or has nothing selected — never
++pulling them away from a quake/EEW/tsunami detail.
++
++## 12. R7-14 — Reporter identity is key-length independent  [T]
++
++The 多重発信 identity is now `SHA-256(full wire key)` (64 hex chars,
++`uq_key_id()`), used by BOTH the receive path and the own-report path:
++a key of any length ≤ `UQ_KEY_WIRE_MAX` (4096) keeps a stable, unique
++identity; longer or empty key fields are dropped as malformed.  The
++round-6 N1 class of bug (fixed-size copies collapsing identities)
++cannot recur.  Verified: two distinct 299-char keys → two reporters;
++same key within 300 s → duplicate; empty / >4096 → dropped.
++
++The raw event's users count now includes a reporter whose report could
++not be aggregated (no peer table yet / unmapped area / list at cap):
++the event no longer claims "0 users" for a real, verified report.
++
++## 13. R7-12 — `jget_str()` no longer reads past the buffer  [T]
++
++A `\uXXXX` escape cut off by the end of the string had `p += 4` jump
++past the NUL (ASan heap-buffer-overflow).  The parser now counts the
++hex digits: fewer than 4 ⇒ the malformed escape is replaced by `?`
++(also for lone surrogates D800-DFFF, which are not valid UTF-8).
++ASan-clean on the exact input that crashed before.
++
++## 14. R7-13 — Oversized JSON lines are discarded whole  [T]
++
++`on_json_input()` used a `jline_t` state machine (`jline_feed()`): a
++line that would not fit the (now 1 MB+) buffer is discarded up to its
++newline and reported in the log, instead of having its tail parsed as
++a fresh line.
++
++## 15. Test-suite nits  [T]
++
++* `tests/probe_backfill.c`'s documented build line now includes
++  `epsp_voice.c` (and links).
++* New `tests/round7_regress.sh` builds and runs the round-7 unit tests
++  (client + GUI, ASan/UBSan) and is wired into `tests/run_tests.sh`
++  (63 checks total, all passing).  The runner redirects the client's
++  stdin in the hermetic join test (TTY/SIGTTIN robustness).
++
++---
++
++## Verification summary
++
++* `tests/run_tests.sh` — **63/63 PASS** (ASan/UBSan clean), including
++  the new round-7 unit tests.
++* `tests/round7_regress.sh` — all round-7 checks pass (17 client, 36
++  GUI assertions).
++* uqdiff differential harness — 4000 randomized scenarios,
++  **0 mismatches** old-vs-new evaluation.
++* Round-7 probe suite (external probes, live API data):
++  backfill order, first-area code, chime gate, stale-EEW banner,
++  124-point record, jget_str ASan, key identity — all pass on the
++  fixed tree.
++* Round-6 regression probes (F1/F2/F3/N1) — still pass (no
++  regressions).
++* GUI `--demo --hold-uq` screenshot renders the episode UI correctly
++  under Xvfb.
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/epsp_client.c b/epsp_client.c
+--- a/epsp_client.c	2026-12-02 10:10:33.000000000 +0000
++++ b/epsp_client.c	2026-12-03 03:17:55.460900837 +0000
+@@ -25,6 +25,7 @@
+ #include <string.h>
+ #include <sys/socket.h>
+ #include <unistd.h>
++#include <openssl/evp.h>
+ 
+ /* ------------------------------------------------------------- servers -- */
+ 
+@@ -2235,30 +2236,64 @@
+     return t;
+ }
+ 
+-/* peers in one area; -1 when the area is absent from the dictionary */
+-static int ap_peers_locked(const client_t *cs, int code)
++/* EPSP area codes are 3 digits (010..999). */
++#define UQ_AREA_CODES 1000
++#define UQ_RES_MAX    256
++
++/* peers per area code (-1 = absent from the dictionary); O(ap_n) once */
++static void ap_peers_table(const client_t *cs, int peers_of[UQ_AREA_CODES])
+ {
+-    for (size_t i = 0; i < cs->ap_n; i++)
+-        if (cs->ap[i].code == code) return cs->ap[i].peers;
+-    return -1;
++    for (int i = 0; i < UQ_AREA_CODES; i++) peers_of[i] = -1;
++    for (size_t i = cs->ap_n; i-- > 0; ) {       /* first entry wins */
++        int c = cs->ap[i].code;
++        if (c >= 0 && c < UQ_AREA_CODES) peers_of[c] = cs->ap[i].peers;
++    }
+ }
+ 
+-static int uq_count_area(const uq_ent_t *uq, size_t n, int area)
++/* Aggregator.CalcConfidence's decision table, from the four rates */
++static int uq_level_from(double speed, double rate, double area_rate,
++                         double region_rate)
+ {
+-    int c = 0;
+-    for (size_t i = 0; i < n; i++) if (uq[i].area == area) c++;
+-    return c;
++    static const struct { double f; int conf; } pairs[] = {
++        { 1.400, 4 }, { 1.200, 3 }, { 1.000, 2 }, { 0.875, 1 },
++    };
++    for (size_t pi = 0; pi < sizeof pairs / sizeof pairs[0]; pi++) {
++        double f = pairs[pi].f;
++        int conf = pairs[pi].conf;
++        if (speed >= 0.25 * f && area_rate >= 0.05 * f) return conf;
++        if (speed >= 0.15 * f && area_rate >= 0.30 * f) return conf;
++        if (rate  >= 0.01 * f && area_rate >= 0.035 * f) return conf;
++        if (rate  >= 0.006 * f && area_rate >= 0.04 * f &&
++            region_rate >= fmin(1.0 * f, 1.0)) return conf;
++        if (speed >= 0.18 * f && area_rate >= 0.04 * f &&
++            region_rate >= fmin(1.0 * f, 1.0)) return conf;
++    }
++    return 0;
+ }
+ 
+-/* Aggregator.CalcConfidence for ONE prefix [0..n) — level 0..4.
++/* Aggregator.CalcConfidence for ONE prefix [0..n) — level 0..4, O(n).
+  * area  = reports-in-area / peers-in-area   (9xx areas score 0)
+  * region= reports-in-region / total reports (the C# divides by the
+  *         report count, not by peers — kept exactly)                  */
++/* per-prefix reference; production uses uq_best_level() (tests call this) */
++__attribute__((unused))
+ static int uq_calc_confidence(const uq_ent_t *uq, size_t n,
+                               const client_t *cs)
+ {
+     if (n < 3) return 0;
+ 
++    int peers_of[UQ_AREA_CODES];
++    int cnt[UQ_AREA_CODES];
++    int rg[9] = { 0 };
++    ap_peers_table(cs, peers_of);
++    memset(cnt, 0, sizeof cnt);
++    for (size_t i = 0; i < n; i++) {
++        int a = uq[i].area;
++        if (a < 0 || a >= UQ_AREA_CODES) continue;
++        cnt[a]++;
++        if (a / 100 < 9) rg[a / 100]++;
++    }
++
+     double span = uq[n - 1].ts - uq[0].ts;
+     double speed = span > 0 ? (double)n / span : INFINITY;
+     long tp = ap_total_locked(cs);
+@@ -2267,39 +2302,68 @@
+     double area_rate = 0;
+     for (size_t i = 0; i < n; i++) {
+         int a = uq[i].area;
+-        if (a / 100 == 9) continue;              /* uq.Key[0] == '9'    */
+-        int p = ap_peers_locked(cs, a);
++        if (a < 0 || a >= UQ_AREA_CODES || a / 100 == 9) continue;
++        int p = peers_of[a];
+         if (p <= 0) continue;                    /* absent => rate 0    */
+-        double r = (double)uq_count_area(uq, n, a) / (double)p;
++        double r = (double)cnt[a] / (double)p;
+         if (r > area_rate) area_rate = r;
+     }
+-
+     double region_rate = 0;
+-    for (int rg = 0; rg < 9; rg++) {
+-        int c = 0;
+-        for (size_t i = 0; i < n; i++)
+-            if (uq[i].area / 100 == rg) c++;
+-        if (c) {
+-            double r = (double)c / (double)n;
+-            if (r > region_rate) region_rate = r;
+-        }
+-    }
++    for (int r = 0; r < 9; r++)
++        if (rg[r]) {
++            double v = (double)rg[r] / (double)n;
++            if (v > region_rate) region_rate = v;
++        }
++    return uq_level_from(speed, rate, area_rate, region_rate);
++}
++
++/* Aggregator.Evaluate(): the BEST level over ALL prefixes 1..n — in ONE
++ * pass (R7-3).  The per-prefix function above is O(n), so calling it for
++ * every prefix was O(n^2) per report (O(n^3) with the old inner scans);
++ * the counters here are updated incrementally instead.  Results are
++ * identical: an area's report count only grows with the prefix, so the
++ * running max of count/peers IS the prefix's max area rate; the region
++ * rate (count/prefix length) is recomputed per prefix from 9 counters.
++ * Level 4 is the maximum, so the scan stops as soon as it is reached.  */
++static int uq_best_level(const uq_ent_t *uq, size_t n, const client_t *cs)
++{
++    if (n < 3) return 0;
++    int peers_of[UQ_AREA_CODES];
++    int cnt[UQ_AREA_CODES];
++    int rg[9] = { 0 };
++    ap_peers_table(cs, peers_of);
++    memset(cnt, 0, sizeof cnt);
++    long tp = ap_total_locked(cs);
+ 
+-    static const struct { double f; int conf; } pairs[] = {
+-        { 1.400, 4 }, { 1.200, 3 }, { 1.000, 2 }, { 0.875, 1 },
+-    };
+-    for (size_t pi = 0; pi < sizeof pairs / sizeof pairs[0]; pi++) {
+-        double f = pairs[pi].f;
+-        int conf = pairs[pi].conf;
+-        if (speed >= 0.25 * f && area_rate >= 0.05 * f) return conf;
+-        if (speed >= 0.15 * f && area_rate >= 0.30 * f) return conf;
+-        if (rate  >= 0.01 * f && area_rate >= 0.035 * f) return conf;
+-        if (rate  >= 0.006 * f && area_rate >= 0.04 * f &&
+-            region_rate >= fmin(1.0 * f, 1.0)) return conf;
+-        if (speed >= 0.18 * f && area_rate >= 0.04 * f &&
+-            region_rate >= fmin(1.0 * f, 1.0)) return conf;
++    int best = 0;
++    double area_rate = 0;
++    for (size_t c = 1; c <= n; c++) {
++        int a = uq[c - 1].area;
++        if (a >= 0 && a < UQ_AREA_CODES) {
++            cnt[a]++;
++            if (a / 100 < 9) rg[a / 100]++;
++            if (a / 100 != 9 && peers_of[a] > 0) {
++                double r = (double)cnt[a] / (double)peers_of[a];
++                if (r > area_rate) area_rate = r;
++            }
++        }
++        if (c < 3) continue;
++        double span = uq[c - 1].ts - uq[0].ts;
++        double speed = span > 0 ? (double)c / span : INFINITY;
++        double rate = tp > 0 ? (double)c / (double)tp : INFINITY;
++        double region_rate = 0;
++        for (int r = 0; r < 9; r++)
++            if (rg[r]) {
++                double v = (double)rg[r] / (double)c;
++                if (v > region_rate) region_rate = v;
++            }
++        int l = uq_level_from(speed, rate, area_rate, region_rate);
++        if (l > best) {
++            best = l;
++            if (best == 4) break;
++        }
+     }
+-    return 0;
++    return best;
+ }
+ 
+ /* Aggregator.CalcAreaConfidences — which areas are DISPLAYED (the
+@@ -2313,6 +2377,29 @@
+     bool   shown;
+ } uq_area_res_t;
+ 
++typedef struct { bool any; int xmin, xmax, ymin, ymax; } uq_bbox_t;
++
++/* flip an area to "shown" and grow the bounding box of shown positions.
++ * `shown` only ever flips to true, so the box can be kept incrementally
++ * instead of being rebuilt from every result for every report (R7-3). */
++static void uq_mark_shown(uq_area_res_t *r, const area_pos_t *pos,
++                          uq_bbox_t *bb)
++{
++    if (r->shown) return;
++    r->shown = true;
++    if (!pos) return;
++    if (!bb->any) {
++        bb->xmin = bb->xmax = pos->x;
++        bb->ymin = bb->ymax = pos->y;
++        bb->any = true;
++    } else {
++        if (pos->x < bb->xmin) bb->xmin = pos->x;
++        if (pos->x > bb->xmax) bb->xmax = pos->x;
++        if (pos->y < bb->ymin) bb->ymin = pos->y;
++        if (pos->y > bb->ymax) bb->ymax = pos->y;
++    }
++}
++
+ static void uq_calc_area_confidences(const uq_ent_t *uq, size_t n,
+                                      const client_t *cs,
+                                      uq_area_res_t *res, int *nres,
+@@ -2320,75 +2407,84 @@
+ {
+     *nres = 0;
+     if (n < 3) return;
++    if (maxres > UQ_RES_MAX) maxres = UQ_RES_MAX;
+ 
+-    for (size_t i = 0; i < n && *nres < maxres; i++) {
+-        bool seen = false;
+-        for (int k = 0; k < *nres; k++)
+-            if (res[k].code == uq[i].area) { seen = true; break; }
+-        if (!seen) {
+-            res[*nres].code = uq[i].area;
+-            res[*nres].count = 0;
+-            res[*nres].conf = -1;
+-            res[*nres].shown = false;
+-            (*nres)++;
+-        }
++    int peers_of[UQ_AREA_CODES];
++    short idx_of[UQ_AREA_CODES];
++    ap_peers_table(cs, peers_of);
++    for (int i = 0; i < UQ_AREA_CODES; i++) idx_of[i] = -1;
++
++    /* distinct areas in first-appearance order, with full-list counts */
++    for (size_t i = 0; i < n; i++) {
++        int a = uq[i].area;
++        if (a < 0 || a >= UQ_AREA_CODES) continue;
++        int k = idx_of[a];
++        if (k < 0) {
++            if (*nres >= maxres) continue;
++            k = (*nres)++;
++            idx_of[a] = (short)k;
++            res[k].code = a;
++            res[k].count = 0;
++            res[k].conf = -1;
++            res[k].shown = false;
++        }
++        res[k].count++;
++    }
++
++    /* per-result lookups done ONCE (the old code redid them per report) */
++    const area_pos_t *rpos[UQ_RES_MAX];
++    bool promotable[UQ_RES_MAX];
++    for (int k = 0; k < *nres; k++) {
++        int p = peers_of[res[k].code];
++        rpos[k] = area_pos_find(res[k].code);
++        promotable[k] = p > 0 &&
++            ((res[k].count >= 3 && (double)res[k].count / p >= 0.5) ||
++             (res[k].count >= 5 && (double)res[k].count / p >= 0.1));
+     }
+-    for (size_t i = 0; i < n; i++)
+-        for (int k = 0; k < *nres; k++)
+-            if (res[k].code == uq[i].area) res[k].count++;
+ 
++    uq_bbox_t bb = { false, 0, 0, 0, 0 };
+     /* the leading 2 reports are always display candidates */
+-    for (size_t i = 0; i < n && i < 2; i++)
+-        for (int k = 0; k < *nres; k++)
+-            if (res[k].code == uq[i].area) res[k].shown = true;
++    for (size_t i = 0; i < n && i < 2; i++) {
++        int a = uq[i].area;
++        int k = (a >= 0 && a < UQ_AREA_CODES) ? idx_of[a] : -1;
++        if (k >= 0) uq_mark_shown(&res[k], rpos[k], &bb);
++    }
+ 
+     for (size_t i = 3; i <= n; i++) {
+         int last = uq[i - 1].area;
+-        const area_pos_t *lp = area_pos_find(last);
+-        if (lp) {
+-            /* bounding box of the shown areas' positions (the C# reads
+-             * it from the result set each round)                       */
+-            bool any_pos = false;
+-            int xmin = 0, xmax = 0, ymin = 0, ymax = 0;
+-            for (int k = 0; k < *nres; k++) {
+-                if (!res[k].shown) continue;
+-                const area_pos_t *p = area_pos_find(res[k].code);
+-                if (!p) continue;
+-                if (!any_pos) {
+-                    xmin = xmax = p->x; ymin = ymax = p->y;
+-                    any_pos = true;
+-                } else {
+-                    if (p->x < xmin) xmin = p->x;
+-                    if (p->x > xmax) xmax = p->x;
+-                    if (p->y < ymin) ymin = p->y;
+-                    if (p->y > ymax) ymax = p->y;
+-                }
+-            }
+-            if (any_pos &&
+-                xmin - 35 <= lp->x && lp->x <= xmax + 35 &&
+-                ymin - 45 <= lp->y && lp->y <= ymax + 45) {
+-                for (int k = 0; k < *nres; k++)
+-                    if (res[k].code == last) res[k].shown = true;
+-            }
+-        }
+-        /* count-based promotion (uqByArea covers the FULL list, so one
+-         * pass per prefix is equivalent — the C# recomputes the same
+-         * dictionary each round)                                       */
+-        for (int k = 0; k < *nres; k++) {
+-            if (res[k].shown) continue;
+-            int p = ap_peers_locked(cs, res[k].code);
+-            if (p <= 0) continue;
+-            if ((res[k].count >= 3 && (double)res[k].count / p >= 0.5) ||
+-                (res[k].count >= 5 && (double)res[k].count / p >= 0.1))
+-                res[k].shown = true;
+-        }
++        int kl = (last >= 0 && last < UQ_AREA_CODES) ? idx_of[last] : -1;
++        if (kl >= 0 && rpos[kl] && bb.any &&
++            bb.xmin - 35 <= rpos[kl]->x && rpos[kl]->x <= bb.xmax + 35 &&
++            bb.ymin - 45 <= rpos[kl]->y && rpos[kl]->y <= bb.ymax + 45)
++            uq_mark_shown(&res[kl], rpos[kl], &bb);
++        /* count-based promotion (uqByArea covers the FULL list, so the
++         * rule is the same every round)                                */
++        for (int k = 0; k < *nres; k++)
++            if (!res[k].shown && promotable[k])
++                uq_mark_shown(&res[k], rpos[k], &bb);
++    }
++
++    /* prefecture / region aggregates, once */
++    int cnt_pref[100] = { 0 }, cnt_rg[10] = { 0 };
++    long peers_pref[100] = { 0 }, peers_rg[10] = { 0 };
++    for (size_t i = 0; i < n; i++) {
++        int a = uq[i].area;
++        if (a < 0 || a >= UQ_AREA_CODES) continue;
++        cnt_pref[a / 10]++;
++        cnt_rg[a / 100]++;
++    }
++    for (size_t i = 0; i < cs->ap_n; i++) {
++        int c = cs->ap[i].code;
++        if (c < 0 || c >= UQ_AREA_CODES) continue;
++        peers_pref[c / 10] += cs->ap[i].peers;
++        peers_rg[c / 100]  += cs->ap[i].peers;
+     }
+ 
+     /* confidence values for the shown areas */
+     long tp = ap_total_locked(cs);
+     for (int k = 0; k < *nres; k++) {
+         if (!res[k].shown) continue;
+-        int p = ap_peers_locked(cs, res[k].code);
++        int p = peers_of[res[k].code];
+         if (p <= 0 || tp <= 0) continue;
+         int code = res[k].code;
+         int pref = code / 10, region = code / 100;
+@@ -2398,25 +2494,34 @@
+         if (share < 0.01) c *= share * 100.0;
+         else              c *= 1.2;
+ 
+-        int cnt_pref = 0, peers_pref = 0;
+-        for (size_t i = 0; i < n; i++)
+-            if (uq[i].area / 10 == pref) cnt_pref++;
+-        for (size_t i = 0; i < cs->ap_n; i++)
+-            if (cs->ap[i].code / 10 == pref) peers_pref += cs->ap[i].peers;
+-        int cnt_rg = 0, peers_rg = 0;
+-        for (size_t i = 0; i < n; i++)
+-            if (uq[i].area / 100 == region) cnt_rg++;
+-        for (size_t i = 0; i < cs->ap_n; i++)
+-            if (cs->ap[i].code / 100 == region) peers_rg += cs->ap[i].peers;
+-
+-        if (peers_pref > 0) c *= (double)cnt_pref / peers_pref * 5.0 + 1.0;
+-        if (peers_rg > 0)   c *= (double)cnt_rg / peers_rg * 5.0 + 1.0;
++        if (peers_pref[pref] > 0)
++            c *= (double)cnt_pref[pref] / (double)peers_pref[pref] * 5.0 + 1.0;
++        if (peers_rg[region] > 0)
++            c *= (double)cnt_rg[region] / (double)peers_rg[region] * 5.0 + 1.0;
+         if (c < 0) c = 0;
+         if (c > 100) c = 100;
+         res[k].conf = c / 100.0;
+     }
+ }
+ 
++/* Reporter identity = SHA-256 hex of the full wire key (see epsp_common.h).
++ * Returns false only if the digest itself fails.                       */
++static bool uq_key_id(const char *key, size_t len, char out[UQ_ID_LEN])
++{
++    unsigned char md[EVP_MAX_MD_SIZE];
++    unsigned mdl = 0;
++    out[0] = '\0';
++    if (EVP_Digest(key, len, md, &mdl, EVP_sha256(), NULL) != 1 || mdl != 32)
++        return false;
++    static const char hx[] = "0123456789abcdef";
++    for (unsigned i = 0; i < 32; i++) {
++        out[2 * i]     = hx[md[i] >> 4];
++        out[2 * i + 1] = hx[md[i] & 15];
++    }
++    out[64] = '\0';
++    return true;
++}
++
+ /* epoch (protocol time) -> JST "MM/DD HH:MM:SS", the format the Windows
+  * detail view shows for the episode span                              */
+ static void uq_fmt_jst(double epoch, char *out, size_t outsz)
+@@ -2434,11 +2539,7 @@
+ {
+     /* Evaluate(): best level over ALL prefixes — adding reports can
+      * only grow the prefix set, so the level is monotonic per episode */
+-    int level = 0;
+-    for (size_t c = 1; c <= cs->uq_n; c++) {
+-        int l = uq_calc_confidence(cs->uq, c, cs);
+-        if (l > level) level = l;
+-    }
++    int level = uq_best_level(cs->uq, cs->uq_n, cs);
+     if (level < 3) return;             /* no event below level 3        */
+ 
+     uq_area_res_t res[64];
+@@ -2512,21 +2613,25 @@
+         return;
+     }
+ 
++    /* Reporter identity: SHA-256 of the FULL wire key (R7-14).  A real key
++     * is 216 base64 chars (RSA-1024 SPKI) but nothing may depend on that:
++     * the old fixed copy left "" for any key that did not fit, so every
++     * such report collapsed into one identity and was dropped as a
++     * duplicate.  An empty or absurdly long field is malformed: drop.   */
++    char pub[UQ_ID_LEN];
++    if (flen[2] == 0 || flen[2] > UQ_KEY_WIRE_MAX ||
++        !uq_key_id((const char *)data + off[2], flen[2], pub)) {
++        LOGD(cs, "userquake with unusable key field — dropped");
++        return;
++    }
++
+     double now = protocol_time(cs);
+ 
+     pthread_mutex_lock(&cs->uq_mx);
+ 
+     /* 多重発信 guard (spec 0.38 §8; Windows uses 300 s): the same public
+      * key is accepted at most once per interval — a flood from one peer
+-     * counts as a single report and emits a single event.
+-     * pub[256]: a real key is 216 base64 chars (RSA-1024 SPKI); the old
+-     * 160-byte copy left pub "" for every real key, so the guard ate
+-     * every verified 555 after the first (round-6 N1).                */
+-    char pub[256] = "";
+-    if (flen[2] > 0 && flen[2] < sizeof pub) {
+-        memcpy(pub, data + off[2], flen[2]);
+-        pub[flen[2]] = '\0';
+-    }
++     * counts as a single report and emits a single event.              */
+     bool dup_key = false;
+     for (size_t i = 0; i < cs->uq_keys_n; i++) {
+         if (now - cs->uq_keys[i].ts < UQ_KEY_INTERVAL &&
+@@ -2566,10 +2671,14 @@
+      * still ran: the key is spent either way, exactly like the
+      * reference (IsDuplicate happens in RaiseUserquakeEvent, BEFORE
+      * the aggregator ever sees the report).                          */
+-    bool aggregated = area_pos_find(area) != NULL;
++    /* Windows MediatorContext only feeds the aggregator once an area-peer
++     * dictionary exists (`if (areaPeerDictionary != null)`, R7-10): without
++     * a verified 561 the evaluation has no peer counts to work from.   */
++    bool aggregated = area_pos_find(area) != NULL && cs->ap_n > 0;
+     if (aggregated) {
+-        if (cs->uq_n == cs->uq_cap) {
++        if (cs->uq_n == cs->uq_cap && cs->uq_cap < UQ_MAX_REPORTS) {
+             size_t ncap = cs->uq_cap ? cs->uq_cap * 2 : 64;
++            if (ncap > UQ_MAX_REPORTS) ncap = UQ_MAX_REPORTS;
+             void *nb = realloc(cs->uq, ncap * sizeof *cs->uq);
+             if (nb) {
+                 cs->uq = nb;
+@@ -2598,11 +2707,23 @@
+             }
+         if (!seen_earlier) distinct++;
+     }
++    /* A report that was NOT aggregated (area not mapped / no peer table
++     * yet / episode list at its cap) is not in the list, so the loop
++     * above could not count it: the event would claim "0 users" for a
++     * real, verified report.  The 多重発信 guard has already dropped
++     * repeats, so this reporter is new for the current episode.        */
++    {
++        bool in_list = false;
++        for (size_t i = 0; i < cs->uq_n && !in_list; i++)
++            in_list = cs->uq[i].area == area &&
++                      !strcmp(cs->uq[i].pub, pub);
++        if (!in_list) distinct++;
++    }
+     pthread_mutex_unlock(&cs->uq_mx);
+ 
+     LOGA(cs, "感知情報: %s (%d users/40s, verified)%s",
+          area_name(area), distinct,
+-         aggregated ? "" : " [not in AreaPositions — no evaluation]");
++         aggregated ? "" : " [no evaluation: area not mapped / no peer table yet]");
+     {
+         char *j_area = json_escape_str(area_name(area));
+         emit_jsonf(cs, "\"type\":\"userquake\",\"area\":%d,\"area_name\":%s,"
+@@ -2807,9 +2928,12 @@
+             cs->uq_n = 0;
+             cs->uq_detecting = false;
+         }
+-        if (area_pos_find(cs->opt.area)) {
+-            if (cs->uq_n == cs->uq_cap) {
++        /* same gate as the Windows SendUserquake (R7-10): the own report
++         * joins the aggregation only when a peer dictionary exists      */
++        if (area_pos_find(cs->opt.area) && cs->ap_n > 0) {
++            if (cs->uq_n == cs->uq_cap && cs->uq_cap < UQ_MAX_REPORTS) {
+                 size_t ncap = cs->uq_cap ? cs->uq_cap * 2 : 64;
++                if (ncap > UQ_MAX_REPORTS) ncap = UQ_MAX_REPORTS;
+                 void *nb = realloc(cs->uq, ncap * sizeof *cs->uq);
+                 if (nb) {
+                     cs->uq = nb;
+@@ -2818,8 +2942,9 @@
+             }
+             if (cs->uq_n < cs->uq_cap) {
+                 cs->uq[cs->uq_n].ts = now;
+-                snprintf(cs->uq[cs->uq_n].pub,
+-                         sizeof cs->uq[cs->uq_n].pub, "%s", pub);
++                /* same identity function as on_userquake: SHA-256 of the
++                 * full key that goes on the wire                        */
++                uq_key_id(pub, strlen(pub), cs->uq[cs->uq_n].pub);
+                 cs->uq[cs->uq_n].area = cs->opt.area;
+                 cs->uq_n++;
+             }
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/epsp_common.h b/epsp_common.h
+--- a/epsp_common.h	2026-12-02 10:10:33.000000000 +0000
++++ b/epsp_common.h	2026-12-03 03:37:02.396630695 +0000
+@@ -25,7 +25,7 @@
+ 
+ #define EPSP_PROTOCOL_VERSION   "0.38"
+ #define EPSP_SOFTWARE_NAME      "EPSP-Linux-Client"
+-#define EPSP_SOFTWARE_VERSION   "1.1.8"
++#define EPSP_SOFTWARE_VERSION   "1.1.9"
+ 
+ /* Oldest protocol generation we still talk to.  Matches the Windows
+  * client (epsp-peer-cs Const.ALLOW_PROTOCOL_VERSION = 0.30): the live
+@@ -156,6 +156,14 @@
+  * chars (+NUL).  The old 160-byte field silently stored "" for every
+  * REAL key, so the 多重発信 guard treated all reporters as one and
+  * dropped every verified 555 after the first (round-6 N1).            */
++/* A userquake reporter's identity is the SHA-256 (64 hex chars) of the FULL
++ * public key exactly as it appears on the wire.  The key itself can be any
++ * length (R7-14: the old fixed 256-byte copy truncated long keys — the same
++ * key then had different identities on the wire / in the local list, and
++ * every oversized remote key collapsed to ""); the identity never is.   */
++#define UQ_ID_LEN        65          /* 64 hex + NUL                        */
++#define UQ_KEY_WIRE_MAX  4096        /* longest 555 key field we accept     */
++#define UQ_MAX_REPORTS   20000       /* reports kept per episode (flood cap) */
+ typedef struct uq_ent    { double ts; char pub[256]; int area; } uq_ent_t;
+ 
+ /* 多重発信 guard: last time a given public key was accepted (300 s). */
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/epsp_gui.c b/epsp_gui.c
+--- a/epsp_gui.c	2026-12-02 10:10:33.000000000 +0000
++++ b/epsp_gui.c	2026-12-03 03:08:50.005125810 +0000
+@@ -109,6 +109,7 @@
+     bool    cancelled;
+     bool    followup;
+     bool    verified;           /* signature of the 561 checked OK       */
++    bool    live;               /* arrived on the live stream (not API backfill) */
+     int     hyp_code;
+     char    hyp_name[128];
+     int     codes[256];
+@@ -196,6 +197,7 @@
+     /* history backfill (Windows ReadHistories: api.p2pquake.net) */
+     bool    backfilled;
+     bool    backfilling;
++    time_t  last_disc;              /* when the client last stopped      */
+ 
+     /* history selection */
+     int     sel_type;
+@@ -371,6 +373,7 @@
+             case '/':  ch = '/';  break;
+             case 'u': {
+                 unsigned v = 0;
++                int nhex = 0;
+                 for (int k = 1; k <= 4 && p[k]; k++) {
+                     char c = p[k];
+                     v <<= 4;
+@@ -378,7 +381,13 @@
+                     else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+                     else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+                     else { v = 0xFFFFFFFF; break; }
++                    nhex++;
+                 }
++                /* R7-12: a \uXXXX cut off by the end of the string has fewer
++                 * than 4 digits — treat it as malformed ('?') instead of
++                 * `p += 4`, which jumped past the NUL terminator.  Lone
++                 * surrogates are not valid UTF-8 either.                  */
++                if (nhex < 4 || (v >= 0xD800 && v <= 0xDFFF)) v = 0xFFFFFFFF;
+                 if (v != 0xFFFFFFFF) {
+                     p += 4;
+                     /* UTF-8 encode (BMP) */
+@@ -1718,6 +1727,28 @@
+ 
+ /* ==================================================== event handlers === */
+ 
++/* Which chime a 551 earns, as the Windows SoundPlayer decides it (R7-2).
++ * k = information type 1..5, sc = intensity (scale_str_to_int), minscale
++ * and foreign_opt = the user's MinScale / 海外地震 settings.
++ * Returns the Snd index 0..4, or -1 for "silent".  In order:
++ *   Unknown type / 震源情報 (kind 2)     -> silent
++ *   if (scale < MinScale && !foreign) return;      <- the GATE
++ *   calcSoundType(): Foreign -> Snd0, else FIXED thresholds
++ *     >=55 Snd4, >=45 Snd3, >=30 Snd2, otherwise Snd1
++ * Gate and mapping are separate: below MinScale there is NO sound (the
++ * old code rang Snd1 for intensity 1/2 regardless of the gate).        */
++static int quake_sound_index(int k, int sc, int minscale, bool foreign_opt)
++{
++    if (k < 1 || k > 5 || k == 2) return -1;
++    bool foreign = (k == 5) && foreign_opt;
++    if (sc < minscale && !foreign) return -1;
++    if (k == 5)  return 0;
++    if (sc >= 55) return 4;
++    if (sc >= 45) return 3;
++    if (sc >= 30) return 2;
++    return 1;
++}
++
+ static void on_earthquake(const char *line)
+ {
+     quake_rec_t *q = &st.quakes[0];
+@@ -1811,18 +1842,7 @@
+         static int  last_snd = -1;
+         int k = atoi(q->kind);
+         int sc = scale_str_to_int(q->scale);
+-        int snd = -1;
+-        if (k != 2) {
+-            if (k == 5) {          /* 遠地: gated on the Foreign option */
+-                if (st.foreign) snd = 0;
+-            }
+-            else if (sc >= 55)      snd = 4;   /* 6弱/6強/7              */
+-            else if (sc >= 45)      snd = 3;   /* 5弱/5強                */
+-            else if (sc >= st.minscale) snd = 2; /* >= user MinScale    */
+-            else if (sc >= 10)      snd = 1;   /* 1/2 (below MinScale:
+-                                                 * only audible when the
+-                                                 * gate is lowered)     */
+-        }
++        int snd = quake_sound_index(k, sc, st.minscale, st.foreign);
+         if (snd >= 0 && st.sound && q->sig_ok) {
+             bool repeat = !strcmp(last_occ, q->occurred) && snd == last_snd;
+             if (!repeat) voice_chime_quake(q->kind, q->scale);
+@@ -1918,8 +1938,10 @@
+ 
+ static void eew_apply(void)
+ {
+-    /* the banner always shows the NEWEST EEW (eews[0]) */
+-    eew_rec_t *e = st.neews > 0 ? &st.eews[0] : NULL;
++    /* the banner shows the NEWEST *LIVE* EEW (eews[0]).  A record seeded
++     * from the history API is never a live alert (R7-4): Windows drives
++     * the banner from Client_OnEEW only, ReadAndAddHistories never does. */
++    eew_rec_t *e = (st.neews > 0 && st.eews[0].live) ? &st.eews[0] : NULL;
+ 
+     gtk_widget_set_name(ui.lb_eew_banner,
+         !e ? "eew-banner" :
+@@ -1953,6 +1975,7 @@
+     eew_rec_t *e = &st.eews[0];
+     memset(e, 0, sizeof *e);
+     e->active = true;
++    e->live = true;
+     jget_str(line, "hypocenter", e->hyp_name, sizeof e->hyp_name);
+     jget_bool(line, "cancelled", &e->cancelled);
+     jget_bool(line, "test", &e->test);
+@@ -2152,7 +2175,11 @@
+                is_new ? L(" [新規]", " [new]") : "");
+ 
+     rebuild_history();
+-    select_hist(SEL_UQ);
++    /* Windows never moves the selection on a live event (R7-11).  Follow
++     * the userquake row only when the user is already looking at it or has
++     * nothing selected — never pull them away from a quake/EEW/tsunami. */
++    if (st.sel_type == SEL_NONE || st.sel_type == SEL_UQ)
++        select_hist(SEL_UQ);
+     update_right_panel();
+     queue_map_redraw();
+ }
+@@ -2177,7 +2204,16 @@
+         log_append(L("ネットワークに参加しました (%ld peers)",
+                      "joined the network (%ld peers)"), st.net_size);
+         /* Windows Connect() -> ReadHistories(): seed the history list
+-         * from the official web API right after joining             */
++         * from the official web API right after joining.  After a
++         * disconnection of >= 30 min Windows (DisconnectionComplement)
++         * clears the list and reads it again (RefreshInformation).  */
++        if (st.backfilled && st.last_disc &&
++                time(NULL) - st.last_disc >= 30 * 60) {
++            st.nquakes = st.ntsus = st.neews = st.neps = 0;
++            st.sel_type = SEL_NONE;
++            st.sel_idx = -1;
++            st.backfilled = false;
++        }
+         backfill_start();
+     } else if (!strcmp(ev, "peer_up") || !strcmp(ev, "peer_down")) {
+         jget_int(line, "peers", &st.peers);
+@@ -2189,6 +2225,7 @@
+         st.connected = false;
+         st.peers = 0;
+         st.have_key = false;
++        st.last_disc = time(NULL);
+         log_append("%s", L("クライアントが停止しました", "client stopped"));
+     }
+     update_status_widgets();
+@@ -2216,12 +2253,57 @@
+     else if (!strcmp(type, "status"))      on_status(line);
+ }
+ 
++/* Line splitter for the client's JSON pipe (R7-13).  Feed raw chunks;
++ * every complete line is handed to cb as a NUL-terminated string.  A line
++ * that would not fit in the buffer is DISCARDED WHOLE, up to its newline —
++ * the old `accn = 0` reset made the tail of an oversized line look like a
++ * fresh line.  Returns the number of lines discarded by this call.       */
++typedef struct {
++    char   *acc;
++    size_t  cap;
++    size_t  n;
++    bool    discarding;
++} jline_t;
++
++static int jline_feed(jline_t *j, const char *buf, size_t bytes,
++                      void (*cb)(const char *line))
++{
++    int ndiscard = 0;
++    const char *b = buf;
++    size_t left = bytes;
++    while (left > 0) {
++        const char *nl = memchr(b, '\n', left);
++        size_t take = nl ? (size_t)(nl - b) : left;
++        if (!j->discarding) {
++            if (j->n + take >= j->cap) {           /* leaves room for NUL */
++                j->discarding = true;
++                j->n = 0;
++                ndiscard++;
++            } else {
++                memcpy(j->acc + j->n, b, take);
++                j->n += take;
++            }
++        }
++        if (!nl) break;                            /* partial line: wait  */
++        if (!j->discarding) {
++            j->acc[j->n] = '\0';
++            cb(j->acc);
++        }
++        j->discarding = false;
++        j->n = 0;
++        b = nl + 1;
++        left -= take + 1;
++    }
++    return ndiscard;
++}
++
+ static gboolean on_json_input(GIOChannel *io, GIOCondition cond,
+                               gpointer data)
+ {
+     (void)data;
+-    static char acc[262144];
+-    static size_t accn = 0;
++    /* one JSON line = at most the client's 1 MB emit cap + envelope */
++    static char acc[(1u << 20) + 65536];
++    static jline_t jl = { acc, sizeof acc, 0, false };
+ 
+     if (cond & (G_IO_HUP | G_IO_ERR)) {
+         st.connected = false;
+@@ -2252,21 +2334,9 @@
+             }
+             break;
+         }
+-        if (accn + bytes >= sizeof acc) accn = 0;     /* overflow guard */
+-        memcpy(acc + accn, buf, bytes);
+-        accn += bytes;
+-
+-        /* process complete lines */
+-        char *start = acc;
+-        char *nl;
+-        while ((nl = memchr(start, '\n', (size_t)(acc + accn - start))) != NULL) {
+-            *nl = '\0';
+-            dispatch_line(start);
+-            start = nl + 1;
+-        }
+-        size_t rest = (size_t)(acc + accn - start);
+-        memmove(acc, start, rest);
+-        accn = rest;
++        if (jline_feed(&jl, buf, bytes, dispatch_line) > 0)
++            log_append("%s", L("過大なJSON行を破棄しました",
++                               "discarded an oversized JSON line"));
+     }
+     return TRUE;
+ }
+@@ -3463,8 +3533,12 @@
+  * same tiny scanner the live JSON stream uses.  Silent fallback:
+  * no curl / no network / bad JSON => nothing happens.             */
+ 
+-/* iterate the top-level objects of a JSON array (depth-1 braces) */
+-static const char *json_next_object(const char *p, char *out, size_t outsz)
++/* iterate the top-level objects of a JSON array (depth-1 braces).
++ * Range form: (*start, *len) describe the object's CONTENT (no braces) in
++ * place, so callers can copy it at its exact size (R7-6: the fixed
++ * 8192-byte copy cut real 551 records with >100 points).             */
++static const char *json_next_object_range(const char *p, const char **start,
++                                          size_t *len)
+ {
+     while (*p && *p != '{') {
+         if (*p == ']') return NULL;
+@@ -3488,11 +3562,23 @@
+         q++;
+     }
+     if (depth != 0) return NULL;
+-    size_t n = (size_t)(q - s);
++    *start = s;
++    *len = (size_t)(q - s);
++    return q + 1;
++}
++
++/* bounded-copy wrapper kept for callers/tests that want a fixed buffer */
++__attribute__((unused))
++static const char *json_next_object(const char *p, char *out, size_t outsz)
++{
++    const char *s;
++    size_t n;
++    p = json_next_object_range(p, &s, &n);
++    if (!p) return NULL;
+     if (n >= outsz) n = outsz - 1;
+     memcpy(out, s, n);
+     out[n] = '\0';
+-    return q + 1;
++    return p;
+ }
+ 
+ /* fetch one page with curl; returns malloc'd body or NULL */
+@@ -3533,22 +3619,23 @@
+     double mag = 0, lat = -999, lon = -999;
+     char hyp_name[128] = "";
+     char dtsu[32] = "";
+-    jget_str(obj, "type", itype, sizeof itype);
+-    const char *is = jfind(obj, "issue");
+-    if (is) {
+-        char sub[512];
+-        /* nested object: scan for the keys inside the issue object */
+-        const char *p = strstr(obj, "\"issue\":{");
++    /* "type" lives in the nested issue object:
++     *   {"issue":{"source":..,"time":..,"type":"DetailScale",..},..}
++     * Copy exactly the object's content: first byte after '{' up to (not
++     * including) its '}' (R7-8: the old copy ran 6 bytes past the brace). */
++    {
++        const char *p = strstr(obj, "\"issue\":{");   /* 9 chars */
+         if (p) {
+-            const char *e = strchr(p + 8, '}');
+-            if (e && (size_t)(e - p) < sizeof sub - 8) {
+-                memcpy(sub, p + 8, (size_t)(e - p - 1));
+-                sub[e - p - 1] = '\0';
++            const char *ib = p + 9;
++            const char *ie = strchr(ib, '}');
++            char sub[512];
++            if (ie && (size_t)(ie - ib) < sizeof sub) {
++                memcpy(sub, ib, (size_t)(ie - ib));
++                sub[ie - ib] = '\0';
+                 jget_str(sub, "type", itype, sizeof itype);
+             }
+         }
+     }
+-    (void)is;
+     const char *tq = jfind(obj, "time");
+     if (tq && *tq == '"') {
+         const char *e = strchr(tq + 1, '"');
+@@ -3584,7 +3671,7 @@
+         int Y, M, D, h, m;
+         if (sscanf(time_s, "%d/%d/%d %d:%d", &Y, &M, &D, &h, &m) == 5)
+             snprintf(q->occurred, sizeof q->occurred,
+-                     "%d日%02d時%02d分頃", D, h, m);
++                     "%d日%02d時%02d分", D, h, m);   /* Windows: no 頃 */
+         else
+             snprintf(q->occurred, sizeof q->occurred, "%s", time_s);
+     }
+@@ -3617,6 +3704,15 @@
+     else
+         snprintf(q->tsunami, sizeof q->tsunami, "3");
+     snprintf(q->kind, sizeof q->kind, "%s", kind);
++    /* Windows ReadAndAddHistories normalisations (R7-7):
++     *   ScalePrompt -> Depth/Magnitude blanked
++     *   Destination -> Scale shown as "3以上"                          */
++    if (!strcmp(itype, "ScalePrompt")) {
++        q->depth[0] = '\0';
++        q->mag[0] = '\0';
++    }
++    if (!strcmp(itype, "Destination"))
++        snprintf(q->scale, sizeof q->scale, "3以上");
+     if (lat > -200 && lon > -200) {
+         q->lat = lat;
+         q->lon = lon;
+@@ -3891,7 +3987,9 @@
+     {
+         const char *p = strstr(obj, "\"area_confidences\":{");
+         if (p) {
+-            p += 19;
++            /* "area_confidences":{ is 20 chars; 19 stopped ON the outer
++             * '{', so the first key was never seen and got code -1 (R7-5) */
++            p += 20;
+             char sub[256];
+             while (*p && *p != '}' && ep->nareas < 64) {
+                 const char *o = strchr(p, '{');
+@@ -3950,50 +4048,72 @@
+     return NULL;
+ }
+ 
+-static int backfill_apply(gpointer data)
+-{
+-    bfill_job_t *job = data;
+-    /* parse each page's objects, then append in reverse page order */
++/* Pure part of the backfill (no GTK): parse the fetched pages into the
++ * record arrays.  Returns the number of pages that held a JSON array.
++ * Split out so tests can drive it with synthetic pages.               */
++static int backfill_ingest(bfill_job_t *job)
++{
++    int ok_pages = 0;
++    /* ORDER (R7-1).  Windows flattens the 5 pages newest->oldest, walks
++     * them Reverse() (oldest first) and AddHistory() inserts each at index
++     * 0, so the list ends newest-first and the 100-row cap keeps the
++     * NEWEST.  Our arrays are newest-first too (live events go to index 0),
++     * so the equivalent is to append NEWEST-first, below any live rows that
++     * arrived while the fetch ran: the cap applied while appending then
++     * keeps the newest 100 per type.  API pages and the records inside a
++     * page are already newest-first, so just walk them in fetch order.   */
+     for (int i = 0; i < 5; i++) {
+         if (!job->pages[i]) continue;
+-        /* page objects are newest-first within the page; to append
+-         * oldest-first overall we walk pages in FETCH order and parse
+-         * each page BACK to FRONT.                                   */
+-        char *bodies[128];
+-        int n = 0;
+         const char *p = job->pages[i];
+-        if (*p != '[') continue;
+-        p++;
+-        char obj[8192];
+-        const char *q = p;
+-        while (n < 128 && (q = json_next_object(q, obj, sizeof obj))) {
+-            bodies[n] = strdup(obj);
+-            if (!bodies[n]) break;
+-            n++;
++        while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
++        if (*p != '[') {
++            free(job->pages[i]);
++            job->pages[i] = NULL;
++            continue;
+         }
+-        for (int k = n - 1; k >= 0; k--) {
+-            if (!bodies[k]) continue;
++        ok_pages++;
++        p++;
++        const char *os;
++        size_t on;
++        while ((p = json_next_object_range(p, &os, &on)) != NULL) {
++            char *obj = malloc(on + 1);          /* exact size, no cap */
++            if (!obj) break;
++            memcpy(obj, os, on);
++            obj[on] = '\0';
+             int code = 0;
+-            jget_int(bodies[k], "code", &code);
++            jget_int(obj, "code", &code);
+             switch (code) {
+-            case 551: backfill_quake(bodies[k]); break;
+-            case 552: backfill_tsunami(bodies[k]); break;
+-            case 556: backfill_eew(bodies[k]); break;
+-            case 9611: backfill_uq_eval(bodies[k]); break;
++            case 551: backfill_quake(obj); break;
++            case 552: backfill_tsunami(obj); break;
++            case 556: backfill_eew(obj); break;
++            case 9611: backfill_uq_eval(obj); break;
+             }
+-            free(bodies[k]);
++            free(obj);
+         }
+         free(job->pages[i]);
+         job->pages[i] = NULL;
+     }
++    return ok_pages;
++}
++
++static int backfill_apply(gpointer data)
++{
++    bfill_job_t *job = data;
++    int ok_pages = backfill_ingest(job);
+     free(job);
+     st.backfilling = false;
+-    st.backfilled = true;
++    /* R7-9: only a fetch that returned data counts.  If every page failed
++     * (offline, no curl) stay un-backfilled so the next join retries —
++     * Windows re-reads the history on every Connect().                  */
++    if (ok_pages > 0) st.backfilled = true;
+     rebuild_history();
+     update_right_panel();
+     queue_map_redraw();
+-    log_append("%s", L("履歴を取得しました (api.p2pquake.net)",
+-                      "history backfilled (api.p2pquake.net)"));
++    log_append("%s", ok_pages > 0
++               ? L("履歴を取得しました (api.p2pquake.net)",
++                   "history backfilled (api.p2pquake.net)")
++               : L("履歴を取得できませんでした (次回接続時に再試行)",
++                   "history backfill failed (will retry on next join)"));
+     return FALSE;                   /* one-shot idle */
+ }
+ 
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/tests/probe_backfill.c b/tests/probe_backfill.c
+--- a/tests/probe_backfill.c	2026-12-02 10:10:33.000000000 +0000
++++ b/tests/probe_backfill.c	2026-12-03 03:41:06.045889843 +0000
+@@ -4,10 +4,11 @@
+  * ReadHistories does) and assert the record mapping.
+  *
+  * Build: cc -O1 -std=gnu11 -D_GNU_SOURCE $(pkg-config --cflags gtk+-3.0) \
+- *          -I<tree> probe_backfill.c -o probe_backfill \
+- *          $(pkg-config --libs gtk+-3.0) -lpthread -lm
++ *          -I<tree> probe_backfill.c <tree>/epsp_voice.c -o probe_backfill \
++ *          $(pkg-config --libs gtk+-3.0) -lpthread -lm -lssl -lcrypto
+  * (includes epsp_gui.c with main renamed — no window is created; only
+- *  the pure record-mapping functions are exercised)
++ *  the pure record-mapping functions are exercised; epsp_voice.c is
++ *  linked for the voice_* symbols epsp_gui.c references)
+  */
+ #define main gui_main
+ #include "epsp_gui.c"
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/tests/round7_regress.sh b/tests/round7_regress.sh
+--- a/tests/round7_regress.sh	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/round7_regress.sh	2026-12-03 03:18:23.592049762 +0000
+@@ -0,0 +1,81 @@
++#!/bin/bash
++# round7_regress.sh — round-7 (v1.1.8 findings) regression tests.
++#
++# Builds and runs:
++#   unit_round7_client.c  (R7-3, R7-10, R7-14 + report cap)   [ASan/UBSan]
++#   unit_round7_gui.c     (R7-1,2,4,5,6,7,8,12,13)            [ASan/UBSan]
++#
++# Usage: tests/round7_regress.sh [build_dir]     (default: the source root)
++set -u
++cd "$(dirname "$0")/.."
++ROOT=$PWD
++cd "$ROOT"
++
++FAIL=0
++ok()   { echo "  PASS: $1"; }
++bad()  { echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
++
++GT=${GT:-/home/z/my-project/gtkroot}
++if [ -d "$GT/usr/lib/x86_64-linux-gnu/pkgconfig" ]; then
++    export PKG_CONFIG_PATH="$GT/usr/lib/x86_64-linux-gnu/pkgconfig:$GT/usr/share/pkgconfig"
++    export PKG_CONFIG_SYSROOT_DIR=""
++    GTK_CFLAGS=$(pkg-config --cflags gtk+-3.0 2>/dev/null)
++    GTK_LIBS=$(pkg-config --libs gtk+-3.0 2>/dev/null)
++    GTK_LIBS="$GTK_LIBS -L$GT/usr/lib/x86_64-linux-gnu"
++else
++    GTK_CFLAGS=$(pkg-config --cflags gtk+-3.0 2>/dev/null)
++    GTK_LIBS=$(pkg-config --libs gtk+-3.0 2>/dev/null)
++fi
++
++SAN="-fsanitize=address,undefined -fno-omit-frame-pointer"
++ASAN_LIB=$(cc -print-file-name=libasan.so)
++
++echo "== round-7 client unit test (ASan/UBSan) =="
++cc -O1 -g $SAN -std=gnu11 -D_GNU_SOURCE \
++   -o /tmp/unit_round7_client tests/unit_round7_client.c \
++   epsp_util.c epsp_verify.c -lpthread -lm -lssl -lcrypto \
++   || { echo "build failed"; exit 1; }
++mkdir -p /tmp/r7out && cd /tmp/r7out
++if env ASAN_OPTIONS=detect_leaks=0 /tmp/unit_round7_client; then
++    :
++else
++    bad "round-7 client unit test"
++    cd "$ROOT"; exit 1
++fi
++cd "$ROOT"
++
++echo "== round-7 GUI unit test (ASan/UBSan) =="
++cc -O1 -g $SAN -std=gnu11 -D_GNU_SOURCE $GTK_CFLAGS \
++   -o /tmp/unit_round7_gui tests/unit_round7_gui.c \
++   epsp_util.c epsp_verify.c epsp_voice.c $GTK_LIBS \
++   -lpthread -lm -lssl -lcrypto \
++   || { echo "build failed"; exit 1; }
++
++# headless run if possible
++XVFB=""
++if command -v Xvfb >/dev/null 2>&1; then
++    Xvfb :97 -screen 0 1280x900x24 >/dev/null 2>&1 &
++    XVFB=$!
++    sleep 1
++    DISPLAY=:97
++    export DISPLAY
++fi
++mkdir -p /tmp/r7out && cd /tmp/r7out
++if env ASAN_OPTIONS=detect_leaks=0 LD_LIBRARY_PATH="$GT/usr/lib/x86_64-linux-gnu" \
++       /tmp/unit_round7_gui; then
++    :
++else
++    bad "round-7 GUI unit test"
++    cd "$ROOT"; [ -n "$XVFB" ] && kill $XVFB 2>/dev/null
++    exit 1
++fi
++cd "$ROOT"
++[ -n "$XVFB" ] && kill $XVFB 2>/dev/null
++
++echo
++if [ "$FAIL" -eq 0 ]; then
++    echo "ROUND-7 REGRESS: ALL PASS"
++else
++    echo "ROUND-7 REGRESS: FAILED ($FAIL)"
++    exit 1
++fi
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/tests/run_tests.sh b/tests/run_tests.sh
+--- a/tests/run_tests.sh	2026-12-02 10:10:33.000000000 +0000
++++ b/tests/run_tests.sh	2026-12-03 03:41:38.784058789 +0000
+@@ -75,7 +75,7 @@
+ ASAN_LIB=$(cc -print-file-name=libasan.so)
+ timeout 70 env LD_PRELOAD="$ASAN_LIB":/tmp/connect_shim.so ASAN_OPTIONS=detect_leaks=0 \
+     /tmp/epsp_client_asan --port 6915 --duration 40 --debug \
+-    --log /tmp/uq.jsonl > /tmp/client.log 2>&1
++    --log /tmp/uq.jsonl > /tmp/client.log 2>&1 </dev/null
+ RC=$?
+ T1=$(date +%s)
+ sleep 2                     # let the fake peer print its FAKEPEER_SUMMARY
+@@ -299,7 +299,7 @@
+ timeout 20 env LD_PRELOAD="$ASAN_LIB":/tmp/connect_shim.so \
+     ASAN_OPTIONS=detect_leaks=0 CONNECT_SHIM_PORT=9998 \
+     /tmp/epsp_client_asan --no-listen --duration 6 --debug \
+-    > /tmp/client192.log 2>&1
++    > /tmp/client192.log 2>&1 </dev/null
+ RC192=$?
+ kill $SRV192 2>/dev/null; wait $SRV192 2>/dev/null
+ grep -q "\[fake\] 192 ''" /tmp/fakesrv192.log \
+@@ -324,7 +324,7 @@
+ timeout 25 env LD_PRELOAD="$ASAN_LIB":/tmp/connect_shim.so \
+     ASAN_OPTIONS=detect_leaks=0 CONNECT_SHIM_PORT=9997 \
+     /tmp/epsp_client_asan --no-listen --duration 12 --debug \
+-    > /tmp/client155.log 2>&1
++    > /tmp/client155.log 2>&1 </dev/null
+ RC155=$?
+ kill $SRV155 2>/dev/null; wait $SRV155 2>/dev/null
+ grep -q "\[fake\] 155 ''" /tmp/fakesrv155.log \
+@@ -364,7 +364,7 @@
+     ASAN_OPTIONS=detect_leaks=0 CONNECT_SHIM_PORT=9996 \
+     CONNECT_SHIM_BLACKHOLE=127.0.0.1:6916 \
+     /tmp/epsp_client_asan --no-listen --duration 14 --debug \
+-    > /tmp/clienttu.log 2>&1
++    > /tmp/clienttu.log 2>&1 </dev/null
+ RCTU=$?
+ sleep 2                     # let the extra-mode fake peer print its summary
+ kill $PEERTU $SRVTU $BHTU 2>/dev/null; wait $PEERTU $SRVTU $BHTU 2>/dev/null
+@@ -387,6 +387,16 @@
+     && ok "all four extra live peers completed the handshake" \
+     || bad "all four extra live peers completed the handshake"
+ 
++echo "== round-7 regression (v1.1.8 findings) =="
++if [ -x tests/round7_regress.sh ]; then
++    if tests/round7_regress.sh > /tmp/round7.log 2>&1; then
++        ok "round-7 findings: all unit checks pass"
++    else
++        cat /tmp/round7.log
++        bad "round-7 findings: all unit checks pass"
++    fi
++fi
++
+ echo
+ if [ $FAIL -eq 0 ]; then
+     echo "ALL TESTS PASSED"
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/tests/unit_round7_client.c b/tests/unit_round7_client.c
+--- a/tests/unit_round7_client.c	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/unit_round7_client.c	2026-12-03 03:08:50.004125805 +0000
+@@ -0,0 +1,210 @@
++/*
++ * unit_round7_client.c — regression test for the round-7 CLIENT findings.
++ *
++ *   R7-14  reporter identity: keys longer than the old 256-byte field keep
++ *          distinct identities (were truncated / collapsed to "")
++ *   R7-10  no aggregation before the area-peer dictionary exists (Windows
++ *          MediatorContext: `if (areaPeerDictionary != null)`)
++ *   R7-3   evaluating a large episode is linear, not cubic
++ *   cap    UQ_MAX_REPORTS bounds the per-episode report list
++ *
++ * Drives the real on_userquake() with synthetic 555 payloads; the client
++ * source is #included with main renamed.  Run via tests/round7_regress.sh.
++ */
++#define main epsp_client_main
++#include "../epsp_client.c"
++#undef main
++#include <time.h>
++
++static int g_fail;
++#define CHECK(cond, name) do {                                   \
++    if (cond) printf("  PASS: %s\n", name);                      \
++    else { printf("  FAIL: %s\n", name); g_fail++; }             \
++} while (0)
++
++static double mono(void)
++{
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
++}
++
++/* 555 payload: sig:expiry:pub:keysig:key_expiry:unique,area */
++static size_t mk555(char *out, size_t cap, const char *key, int area)
++{
++    int n = snprintf(out, cap, "SIG:2099/12/31 23-59-59:%s:KS:KE:UNIQ,%d",
++                     key, area);
++    return (size_t)n;
++}
++
++static void mkkey(char *out, size_t len, char tail)
++{
++    memset(out, 'A', len);
++    out[len - 1] = tail;           /* differs ONLY in the last byte */
++    out[len] = '\0';
++}
++
++static void give_peer_table(client_t *cs)
++{
++    size_t na = sizeof k_area_pos / sizeof k_area_pos[0];
++    cs->ap_n = 0;
++    for (size_t i = 0; i < na && i < 40; i++) {
++        cs->ap[cs->ap_n].code = k_area_pos[i].code;
++        cs->ap[cs->ap_n].peers = 100;
++        cs->ap_n++;
++    }
++}
++
++static client_t *new_client(const char *logname)
++{
++    client_t *cs = calloc(1, sizeof *cs);
++    client_init(cs);
++    cs->logf = fopen(logname, "w");
++    return cs;
++}
++
++static int last_users(const char *logname)
++{
++    FILE *f = fopen(logname, "r");
++    char line[2048];
++    int users = -1;
++    while (f && fgets(line, sizeof line, f)) {
++        const char *p = strstr(line, "\"type\":\"userquake\"");
++        if (!p) continue;
++        p = strstr(line, "\"users\":");
++        if (p) users = atoi(p + 8);
++    }
++    if (f) fclose(f);
++    return users;
++}
++
++int main(void)
++{
++    char pkt[8192], key1[400], key2[400];
++    int area = k_area_pos[0].code;
++
++    /* --------------------------------------------- R7-14 identities --- */
++    printf("R7-14 reporter identity independent of key length\n");
++    {
++        client_t *cs = new_client("r7c_a.jsonl");
++        give_peer_table(cs);
++        mkkey(key1, 299, '1');       /* >= 256: the old field could not hold it */
++        mkkey(key2, 299, '2');       /* differs only AFTER byte 255             */
++        size_t n = mk555(pkt, sizeof pkt, key1, area);
++        on_userquake(cs, (uint8_t *)pkt, n, true);
++        n = mk555(pkt, sizeof pkt, key2, area);
++        on_userquake(cs, (uint8_t *)pkt, n, true);
++        CHECK(cs->uq_n == 2, "two different 299-char keys are two reporters");
++        fflush(cs->logf);
++        CHECK(last_users("r7c_a.jsonl") == 2, "event reports 2 distinct users");
++
++        n = mk555(pkt, sizeof pkt, key1, area);   /* same key again */
++        on_userquake(cs, (uint8_t *)pkt, n, true);
++        CHECK(cs->uq_n == 2, "same key again within 300 s is a duplicate (dropped)");
++
++        mkkey(key1, 216, 'x');                    /* a real-size RSA-1024 key */
++        n = mk555(pkt, sizeof pkt, key1, area);
++        on_userquake(cs, (uint8_t *)pkt, n, true);
++        CHECK(cs->uq_n == 3, "a normal 216-char key still counts");
++
++        /* own report (send path) uses the SAME identity function */
++        char id_a[UQ_ID_LEN], id_b[UQ_ID_LEN];
++        mkkey(key2, 299, '2');
++        uq_key_id(key2, strlen(key2), id_a);
++        CHECK(!strcmp(id_a, cs->uq[1].pub),
++              "identity of a key == identity stored for its remote report");
++        uq_key_id(key2, strlen(key2), id_b);
++        CHECK(strlen(id_a) == 64 && !strcmp(id_a, id_b),
++              "identity is a stable 64-hex SHA-256");
++
++        size_t before = cs->uq_n;
++        n = (size_t)snprintf(pkt, sizeof pkt, "SIG:EXP::KS:KE:U,%d", area);
++        on_userquake(cs, (uint8_t *)pkt, n, true);
++        CHECK(cs->uq_n == before, "empty key field is dropped");
++        char *huge = malloc(UQ_KEY_WIRE_MAX + 200);
++        memset(huge, 'B', UQ_KEY_WIRE_MAX + 100);
++        huge[UQ_KEY_WIRE_MAX + 100] = '\0';
++        char *big = malloc(UQ_KEY_WIRE_MAX + 400);
++        n = (size_t)snprintf(big, UQ_KEY_WIRE_MAX + 400,
++                             "SIG:EXP:%s:KS:KE:U,%d", huge, area);
++        on_userquake(cs, (uint8_t *)big, n, true);
++        CHECK(cs->uq_n == before, "key field > UQ_KEY_WIRE_MAX is dropped");
++        free(huge);
++        free(big);
++        fclose(cs->logf);
++    }
++
++    /* ------------------------------------------- R7-10 peer-table gate -- */
++    printf("R7-10 aggregation needs the area-peer dictionary\n");
++    {
++        client_t *cs = new_client("r7c_b.jsonl");
++        mkkey(key1, 216, 'p');
++        size_t n = mk555(pkt, sizeof pkt, key1, area);
++        on_userquake(cs, (uint8_t *)pkt, n, true);
++        fflush(cs->logf);
++        CHECK(cs->ap_n == 0 && cs->uq_n == 0,
++              "no peer table yet: report is NOT aggregated");
++        CHECK(last_users("r7c_b.jsonl") == 1,
++              "...but the raw userquake event is still emitted");
++        give_peer_table(cs);
++        mkkey(key2, 216, 'q');
++        n = mk555(pkt, sizeof pkt, key2, area);
++        on_userquake(cs, (uint8_t *)pkt, n, true);
++        CHECK(cs->uq_n == 1, "with a peer table the report is aggregated");
++        fclose(cs->logf);
++    }
++
++    /* ----------------------------------------------- report-count cap -- */
++    printf("report cap\n");
++    {
++        client_t *cs = new_client("r7c_c.jsonl");
++        give_peer_table(cs);
++        cs->uq = calloc(UQ_MAX_REPORTS, sizeof *cs->uq);
++        cs->uq_cap = UQ_MAX_REPORTS;
++        cs->uq_n = UQ_MAX_REPORTS;
++        double now = protocol_time(cs);
++        for (size_t i = 0; i < cs->uq_n; i++) {
++            cs->uq[i].ts = now - 5.0 + (double)i * (5.0 / UQ_MAX_REPORTS);
++            cs->uq[i].area = k_area_pos[i % 30].code;
++            snprintf(cs->uq[i].pub, sizeof cs->uq[i].pub, "k%zu", i);
++        }
++        mkkey(key1, 216, 'c');
++        size_t n = mk555(pkt, sizeof pkt, key1, area);
++        on_userquake(cs, (uint8_t *)pkt, n, true);
++        CHECK(cs->uq_n == UQ_MAX_REPORTS && cs->uq_cap == UQ_MAX_REPORTS,
++              "a full episode list is not grown or overrun");
++        fclose(cs->logf);
++        free(cs->uq);
++    }
++
++    /* ------------------------------------------ R7-3 evaluation cost --- */
++    printf("R7-3 evaluation cost\n");
++    {
++        client_t *cs = new_client("r7c_d.jsonl");
++        give_peer_table(cs);
++        size_t N = 3000;
++        cs->uq = calloc(N, sizeof *cs->uq);
++        cs->uq_cap = N;
++        cs->uq_n = N;
++        for (size_t i = 0; i < N; i++) {
++            cs->uq[i].ts = 1000.0 + (double)i * 0.05;
++            cs->uq[i].area = k_area_pos[i % 30].code;
++        }
++        double t0 = mono();
++        int lv = uq_best_level(cs->uq, cs->uq_n, cs);
++        uq_area_res_t res[64];
++        int nres = 0;
++        uq_calc_area_confidences(cs->uq, cs->uq_n, cs, res, &nres, 64);
++        double dt = mono() - t0;
++        printf("  (3000-report evaluation: %.2f ms, level %d, %d areas)\n",
++               dt * 1e3, lv, nres);
++        /* the cubic version needs ~3.5 s here; allow 250 ms even under ASan */
++        CHECK(dt < 0.25, "3000-report evaluation finishes in < 250 ms");
++        CHECK(lv >= 0 && lv <= 4, "level is within 0..4");
++        fclose(cs->logf);
++        free(cs->uq);
++    }
++
++    printf("\n%s\n", g_fail ? "ROUND-7 CLIENT: FAILED" : "ROUND-7 CLIENT: ALL PASS");
++    return g_fail ? 1 : 0;
++}
+diff -ruN -x '*.o' -x epsp_client -x epsp_gui -x screenshots -x '*.zip' -x voice -x sounds -x map -x __pycache__ -x patches a/tests/unit_round7_gui.c b/tests/unit_round7_gui.c
+--- a/tests/unit_round7_gui.c	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/unit_round7_gui.c	2026-12-03 03:08:50.004125805 +0000
+@@ -0,0 +1,304 @@
++/*
++ * unit_round7_gui.c — hermetic regression test for the round-7 GUI findings.
++ *
++ * Drives the REAL production code (epsp_gui.c is #included with main
++ * renamed; no window is created) with synthetic api.p2pquake.net pages:
++ *
++ *   R7-1   backfill order: newest first, below live rows, cap keeps NEWEST
++ *   R7-2   chime gate vs clip mapping (Windows SoundPlayer)
++ *   R7-4   backfilled EEW rows are never "live"
++ *   R7-5   area_confidences: the FIRST key is parsed (was code -1)
++ *   R7-6   records > 8 KB are not cut (150-point 551)
++ *   R7-7   Windows normalisations (ScalePrompt blanks, Destination "3以上")
++ *   R7-8   issue-object scan stays inside the record (ASan)
++ *   R7-12  jget_str: truncated \uXXXX does not run past the NUL (ASan)
++ *   R7-13  JSON line splitter discards an oversized line WHOLE
++ *
++ * Build/run via tests/round7_regress.sh (ASan + UBSan, GTK flags).
++ */
++#define main gui_main
++#include "../epsp_gui.c"
++#undef main
++
++static int g_fail;
++#define CHECK(cond, name) do {                                   \
++    if (cond) printf("  PASS: %s\n", name);                      \
++    else { printf("  FAIL: %s\n", name); g_fail++; }             \
++} while (0)
++
++/* ---- synthetic records, in the shape api.p2pquake.net returns --------- */
++
++/* 551.  `issue` is deliberately the LAST member so that a copy running
++ * past the issue object's '}' also runs past the end of the record.     */
++static char *mk_quake(int day, int hh, int mm, const char *type,
++                      int maxscale, int npoints)
++{
++    size_t cap = 1024 + (size_t)npoints * 128;
++    char *b = malloc(cap);
++    size_t o = 0;
++    o += (size_t)snprintf(b + o, cap - o,
++        "{\"_id\":\"q%d_%d\",\"code\":551,"
++        "\"created_at\":\"2026/12/%02d %02d:%02d:05.000\","
++        "\"earthquake\":{\"domesticTsunami\":\"None\",\"maxScale\":%d,"
++        "\"time\":\"2026/12/%02d %02d:%02d:00\","
++        "\"hypocenter\":{\"depth\":10,\"latitude\":35.1,\"longitude\":139.2,"
++        "\"magnitude\":4.4,\"name\":\"EPI%02d%02d\"}},\"points\":[",
++        hh, mm, day, hh, mm, maxscale, day, hh, mm, hh, mm);
++    for (int i = 0; i < npoints; i++)
++        o += (size_t)snprintf(b + o, cap - o,
++            "%s{\"addr\":\"ADDR%d\",\"isArea\":false,\"pref\":\"PREF\","
++            "\"scale\":30}", i ? "," : "", i);
++    o += (size_t)snprintf(b + o, cap - o,
++        "],\"time\":\"2026/12/%02d %02d:%02d:05.123\","
++        "\"issue\":{\"correct\":\"None\",\"source\":\"JMA\","
++        "\"time\":\"2026/12/%02d %02d:%02d:03\",\"type\":\"%s\"}}",
++        day, hh, mm, day, hh, mm, type);
++    return b;
++}
++
++static char *mk_eew(void)
++{
++    return strdup("{\"_id\":\"w1\",\"code\":556,\"cancelled\":false,"
++        "\"time\":\"2026/12/01 09:00:00.000\","
++        "\"earthquake\":{\"hypocenter\":{\"reduceName\":\"R\",\"name\":\"N\"}},"
++        "\"areas\":[],\"issue\":{\"serial\":\"1\",\"time\":\"2026/12/01 09:00:01\"}}");
++}
++
++static char *mk_eval(void)
++{
++    return strdup("{\"_id\":\"e1\",\"code\":9611,\"confidence\":0.5,\"count\":7,"
++        "\"started_at\":\"2026/12/01 08:00:00.000\","
++        "\"updated_at\":\"2026/12/01 08:00:30.000\","
++        "\"area_confidences\":{\"115\":{\"count\":1,\"confidence\":0.005},"
++        "\"120\":{\"count\":2,\"confidence\":0.3}},"
++        "\"time\":\"2026/12/01 08:00:30.000\"}");
++}
++
++/* join records into a JSON array page */
++static char *mk_page(char **objs, int n)
++{
++    size_t len = 3;
++    for (int i = 0; i < n; i++) len += strlen(objs[i]) + 1;
++    char *pg = malloc(len);
++    size_t o = 0;
++    pg[o++] = '[';
++    for (int i = 0; i < n; i++) {
++        if (i) pg[o++] = ',';
++        size_t l = strlen(objs[i]);
++        memcpy(pg + o, objs[i], l);
++        o += l;
++        free(objs[i]);
++    }
++    pg[o++] = ']';
++    pg[o] = '\0';
++    return pg;
++}
++
++static void reset_state(void)
++{
++    st.nquakes = st.ntsus = st.neews = st.neps = 0;
++}
++
++/* ---- line splitter test callback -------------------------------------- */
++static char g_lines[16][64];
++static int  g_nlines;
++static void collect(const char *line)
++{
++    if (g_nlines < 16) snprintf(g_lines[g_nlines++], 64, "%s", line);
++}
++
++int main(void)
++{
++    /* ---------------------------------------------------- R7-1 order -- */
++    printf("R7-1 backfill order / cap\n");
++    reset_state();
++    snprintf(st.quakes[0].occurred, sizeof st.quakes[0].occurred, "LIVE");
++    st.nquakes = 1;                       /* a live row that arrived first */
++    {
++        bfill_job_t *job = calloc(1, sizeof *job);
++        char *p0[3] = { mk_quake(1, 12, 30, "DetailScale", 30, 1),
++                        mk_quake(1, 12, 20, "DetailScale", 30, 1),
++                        mk_quake(1, 12, 10, "DetailScale", 30, 1) };
++        char *p1[3] = { mk_quake(1, 12, 0, "DetailScale", 30, 1),
++                        mk_quake(1, 11, 50, "DetailScale", 30, 1),
++                        mk_quake(1, 11, 40, "DetailScale", 30, 1) };
++        job->pages[0] = mk_page(p0, 3);
++        job->pages[1] = mk_page(p1, 3);
++        int ok = backfill_ingest(job);
++        CHECK(ok == 2, "two pages ingested");
++        CHECK(st.nquakes == 7, "1 live + 6 backfilled rows");
++        CHECK(!strcmp(st.quakes[0].occurred, "LIVE"),
++              "live row stays on top (backfill goes below it)");
++        CHECK(!strcmp(st.quakes[1].occurred, "1日12時30分") &&
++              !strcmp(st.quakes[6].occurred, "1日11時40分"),
++              "backfilled rows are NEWEST first (12:30 ... 11:40)");
++        int desc = 1;
++        for (int i = 1; i < 6; i++)
++            if (strcmp(st.quakes[i].occurred, st.quakes[i + 1].occurred) < 0 &&
++                strlen(st.quakes[i].occurred) == strlen(st.quakes[i + 1].occurred))
++                desc = 0;
++        CHECK(desc, "list is strictly newest -> oldest");
++        free(job);
++    }
++    reset_state();
++    {
++        bfill_job_t *job = calloc(1, sizeof *job);
++        for (int pg = 0; pg < 2; pg++) {
++            int base = pg * 100, n = pg ? 20 : 100;
++            char **objs = malloc(sizeof(char *) * (size_t)n);
++            for (int i = 0; i < n; i++) {
++                int m = 23 * 60 + 59 - (base + i);       /* newest first */
++                objs[i] = mk_quake(1, m / 60, m % 60, "DetailScale", 30, 1);
++            }
++            job->pages[pg] = mk_page(objs, n);
++            free(objs);
++        }
++        backfill_ingest(job);
++        CHECK(st.nquakes == 100, "120 records -> capped at 100");
++        CHECK(!strcmp(st.quakes[0].occurred, "1日23時59分"),
++              "cap keeps the NEWEST (newest row is on top)");
++        CHECK(!strcmp(st.quakes[99].occurred, "1日22時20分"),
++              "100th row is the 100th newest, the 20 oldest are dropped");
++        free(job);
++    }
++
++    /* ---------------------------------------------- R7-9 return code -- */
++    printf("R7-9 ingest reports whether anything was fetched\n");
++    {
++        bfill_job_t *job = calloc(1, sizeof *job);
++        job->pages[0] = strdup("");                 /* curl failed */
++        job->pages[1] = strdup("<html>502</html>"); /* not an array */
++        CHECK(backfill_ingest(job) == 0, "failed/garbage pages -> 0 ok pages");
++        free(job);
++        job = calloc(1, sizeof *job);
++        CHECK(backfill_ingest(job) == 0, "no pages -> 0 ok pages");
++        free(job);
++    }
++
++    /* ------------------------------------- R7-5 first area_confidence -- */
++    printf("R7-5 area_confidences first key\n");
++    reset_state();
++    {
++        bfill_job_t *job = calloc(1, sizeof *job);
++        char *o[1] = { mk_eval() };
++        job->pages[0] = mk_page(o, 1);
++        backfill_ingest(job);
++        CHECK(st.neps == 1, "episode row created");
++        CHECK(st.neps == 1 && st.eps[0].nareas == 2, "both areas parsed");
++        CHECK(st.neps == 1 && st.eps[0].nareas == 2 &&
++              st.eps[0].areas[0].code == 115 && st.eps[0].areas[1].code == 120,
++              "first key is 115 (not -1), second is 120");
++        free(job);
++    }
++
++    /* ------------------------------------- R7-6/7/8 record handling --- */
++    printf("R7-6 / R7-7 / R7-8 record handling\n");
++    reset_state();
++    {
++        bfill_job_t *job = calloc(1, sizeof *job);
++        char *o[4] = { mk_quake(1, 10, 0, "DetailScale", 30, 150),
++                       mk_quake(1, 9, 0, "ScalePrompt", 30, 2),
++                       mk_quake(1, 8, 0, "Destination", 30, 2),
++                       mk_quake(1, 7, 0, "NoSuchType", 30, 2) };
++        CHECK(strlen(o[0]) > 8192, "synthetic 150-point record is > 8 KB");
++        job->pages[0] = mk_page(o, 4);
++        backfill_ingest(job);
++        CHECK(st.nquakes == 3, "unknown issue type skipped, 3 rows kept");
++        CHECK(st.nquakes == 3 && st.quakes[0].nareas == 150,
++              "R7-6: all 150 points kept (was cut at ~102)");
++        CHECK(st.nquakes == 3 &&
++              !strcmp(st.quakes[0].areas[149].name, "ADDR149"),
++              "R7-6: last point intact");
++        CHECK(st.nquakes == 3 && !strcmp(st.quakes[0].kind, "4"),
++              "R7-8: issue.type read -> DetailScale = kind 4");
++        CHECK(st.nquakes == 3 && st.quakes[1].depth[0] == '\0' &&
++              st.quakes[1].mag[0] == '\0',
++              "R7-7: ScalePrompt -> depth and magnitude blank");
++        CHECK(st.nquakes == 3 && !strcmp(st.quakes[2].scale, "3以上"),
++              "R7-7: Destination -> scale \"3以上\"");
++        CHECK(st.nquakes == 3 && !strstr(st.quakes[0].occurred, "頃"),
++              "R7-7: occurred has no 頃 (Windows: d日HH時mm分)");
++        free(job);
++    }
++
++    /* ------------------------------------------------- R7-4 EEW live -- */
++    printf("R7-4 backfilled EEW is not live\n");
++    reset_state();
++    {
++        bfill_job_t *job = calloc(1, sizeof *job);
++        char *o[1] = { mk_eew() };
++        job->pages[0] = mk_page(o, 1);
++        backfill_ingest(job);
++        CHECK(st.neews == 1, "EEW record ingested");
++        CHECK(st.neews == 1 && !st.eews[0].live,
++              "backfilled EEW row has live == false (no banner)");
++        free(job);
++    }
++
++    /* ------------------------------------------ R7-2 chime gate table -- */
++    printf("R7-2 chime gate / clip mapping (Windows SoundPlayer)\n");
++    CHECK(quake_sound_index(4, 10, 30, false) == -1, "scale 1 below MinScale 30: silent");
++    CHECK(quake_sound_index(4, 20, 30, false) == -1, "scale 2 below MinScale 30: silent");
++    CHECK(quake_sound_index(4, 10, 10, false) == 1,  "scale 1 with MinScale lowered to 10: Snd1");
++    CHECK(quake_sound_index(4, 30, 30, false) == 2,  "scale 3: Snd2");
++    CHECK(quake_sound_index(4, 40, 30, false) == 2,  "scale 4: Snd2");
++    CHECK(quake_sound_index(4, 45, 30, false) == 3,  "scale 5弱: Snd3");
++    CHECK(quake_sound_index(4, 50, 30, false) == 3,  "scale 5強: Snd3");
++    CHECK(quake_sound_index(4, 55, 30, false) == 4,  "scale 6弱: Snd4");
++    CHECK(quake_sound_index(4, 70, 30, false) == 4,  "scale 7: Snd4");
++    CHECK(quake_sound_index(4, 30, 50, false) == -1, "MinScale 5強 silences scale 3");
++    CHECK(quake_sound_index(2, 70, 30, false) == -1, "震源情報 (kind 2) never sounds");
++    CHECK(quake_sound_index(0, 70, 30, false) == -1, "unknown kind 0: silent");
++    CHECK(quake_sound_index(6, 70, 30, false) == -1, "unknown kind 6: silent");
++    CHECK(quake_sound_index(5, -1, 30, true)  == 0,  "遠地, 海外地震 on, no scale: Snd0");
++    CHECK(quake_sound_index(5, -1, 30, false) == -1, "遠地, 海外地震 off, no scale: silent");
++    CHECK(quake_sound_index(5, 45, 30, false) == 0,  "遠地 with scale >= MinScale: Snd0 (Windows)");
++
++    /* --------------------------------------- R7-12 truncated \\u escape - */
++    printf("R7-12 jget_str truncated unicode escape\n");
++    {
++        const char *src = "{\"k\":\"ab\\u12";      /* ends inside the escape */
++        char *exact = malloc(strlen(src) + 1);      /* exact-size heap: ASan */
++        strcpy(exact, src);
++        char out[64] = "";
++        bool r = jget_str(exact, "k", out, sizeof out);
++        CHECK(r && !strncmp(out, "ab", 2), "truncated \\u12 handled, no over-read");
++        free(exact);
++        char out2[64] = "";
++        jget_str("{\"k\":\"x\\u3042y\"}", "k", out2, sizeof out2);
++        CHECK(!strcmp(out2, "xあy"), "well-formed \\u3042 still decodes");
++        char out3[64] = "";
++        jget_str("{\"k\":\"a\\ud83dz\"}", "k", out3, sizeof out3);
++        CHECK(out3[0] == 'a' && out3[1] == '?', "lone surrogate -> '?' (never invalid UTF-8)");
++    }
++
++    /* -------------------------------------------- R7-13 line splitter -- */
++    printf("R7-13 JSON line splitter\n");
++    {
++        char acc[32];
++        jline_t jl = { acc, sizeof acc, 0, false };
++        g_nlines = 0;
++        int nd = 0;
++        nd += jline_feed(&jl, "one\ntw", 6, collect);
++        nd += jline_feed(&jl, "o\nthree\n", 8, collect);
++        CHECK(g_nlines == 3 && !strcmp(g_lines[0], "one") &&
++              !strcmp(g_lines[1], "two") && !strcmp(g_lines[2], "three"),
++              "lines split across chunks are reassembled");
++        /* a 100-byte line cannot fit in a 32-byte buffer: it must vanish
++         * WHOLE — including its tail after the overflow point — and the
++         * next line must come through intact                            */
++        g_nlines = 0;
++        char big[101];
++        memset(big, 'x', 100);
++        big[100] = '\0';
++        nd = jline_feed(&jl, big, 40, collect);
++        nd += jline_feed(&jl, big, 60, collect);
++        nd += jline_feed(&jl, "\nok\n", 4, collect);
++        CHECK(nd == 1, "the oversized line was reported discarded once");
++        CHECK(g_nlines == 1 && !strcmp(g_lines[0], "ok"),
++              "tail of the oversized line is NOT delivered as a line");
++    }
++
++    printf("\n%s\n", g_fail ? "ROUND-7 GUI: FAILED" : "ROUND-7 GUI: ALL PASS");
++    return g_fail ? 1 : 0;
++}
