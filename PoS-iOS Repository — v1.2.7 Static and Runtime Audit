@@ -1,0 +1,172 @@
+# PoS-iOS Repository — v1.2.7 Static and Runtime Audit
+
+**Audit date:** 2026-12-05  
+**Repository:** https://github.com/Niko-Iwamura/PoS-iOS  
+**Branch:** `main`  
+**Latest commit:** `ee98855` — `bughunt v127`  
+**Working tree:** clean after update  
+**Auditor host:** ARM64 Linux sandbox (`aarch64`)
+
+## Executive summary
+
+The repository was fast-forwarded to commit `ee98855`, and the v1.2.7 package was extracted and rebuilt natively for ARM64. The package identifies itself as version 1.2.7 and contains the claimed round-15/round-16 fixes.
+
+The bundled validation is strong: the complete test suite reports **73/73 passing**, the strict five-source warning gate passes, the round-15 and round-16 regression suites pass, and the native client and GTK GUI selftests pass. The native application also connected to the live P2PQuake production network, reaching approximately 2,093–2,101 peers and multiple direct peers.
+
+One confirmed v1.2.7 runtime defect remains:
+
+> **Disconnect/reconnect leaves the GTK JSON-pipe watch active after its `GIOChannel` has been shut down and unreferenced.** Reproducing the user action emits repeated `GLib-CRITICAL: g_io_channel_read_chars: assertion 'channel->is_readable' failed` messages. The issue is in `cli_stop()`/`cli_start()` and is independent of localization.
+
+The packaged binaries are x86-64 while the audit host is ARM64. All runtime conclusions below use a native rebuild; the release-package architecture mismatch remains a portability limitation, not a failure of the rebuilt source.
+
+## Scope limitation
+
+Despite the repository name, the current tree is a Linux C/GTK3 implementation. No `.xcodeproj`, `.xcworkspace`, `Package.swift`, Swift, Objective-C, iOS entitlements, or iOS test target was found. This is therefore not an iOS-specific audit.
+
+## Repository and package update
+
+The latest checkout contains the v1.2.7-era additions, including:
+
+- `P2PQuake-C-GTK3-1.2.7-linux-x86_64.zip`
+- `FIXES-1.2.7.md`
+- `TEST-REPORT-1.2.7.md`
+- round-15 and round-16 regression materials
+- the v1.2.7 source and launcher files
+
+The extracted release binaries report:
+
+```text
+epsp_client: ELF 64-bit LSB pie executable, x86-64
+epsp_gui:    ELF 64-bit LSB pie executable, x86-64
+```
+
+The ARM64 native rebuild reports `ELF 64-bit LSB pie executable, ARM aarch64` for both executables.
+
+## Static verification
+
+### Native build and strict diagnostics
+
+A clean native ARM64 build with GCC, C11, `-Wall`, and `-Wextra` completed successfully for the client and GTK GUI. `make strict` passed all five source checks without warnings.
+
+### Selftests and regression suites
+
+The following checks completed successfully:
+
+- `epsp_client --selftest`
+- `epsp_gui --selftest`
+- `tests/run_tests.sh` — **ALL TESTS PASSED**, including the 73-gate aggregate
+- `tests/round15_regress.sh` — all pipe-integrity, queue-shutdown, and race checks passed
+- `tests/round16_regress.sh` — all deduplication, parser, drop-accounting, fd-hygiene, and fork-failure checks passed
+- ASan/UBSan/LSan gates in the packaged tests
+- round-15 TSan pass
+- fake-network protocol and malformed-packet scenarios
+- Windows-parity and NUnit-derived crypto/aggregator checks
+
+The v1.2.7 claimed fixes for the prior duplicate-guard, fork-failure fd leak, 551 parsing, oversized-event accounting, close-on-exec, and bounded map loading were not contradicted by the automated suites.
+
+### GCC analyzer
+
+The independent `-fanalyzer` compilation exited successfully for `epsp_client.c`, `epsp_util.c`, and `epsp_verify.c`, but emitted two advisory diagnostics:
+
+1. `epsp_client.c:754` reports `order[i]` as potentially uninitialized in the server shuffle. The array is initialized in the immediately preceding loop (`epsp_client.c:751`) before the Fisher–Yates loop. This is consistent with the analyzer false positive recorded in prior audit work and was not reproduced as a runtime defect.
+2. `epsp_util.c:97` reports a leak at the `iconv_open()` failure sentinel. `iconv_open()` returns `(iconv_t)-1` on failure; there is no open conversion descriptor to close on that path. This is analyzer modeling noise, not a confirmed leak.
+
+These diagnostics should remain visible in CI, but they are not classified as confirmed bugs in this audit.
+
+## Runtime and real-user verification
+
+### Native live GUI session
+
+The rebuilt GUI was launched under Xvfb with a clean configuration directory, auto-connect enabled, area `901`, and port `6911`. A 25-second live screenshot showed:
+
+- connected state
+- network size `2093`
+- 3 direct peers
+- port `6911` reported closed/NAT
+- key status `allocated`
+- a correctly rendered Japan map and toolbar
+
+The live screenshot is [live-gui.png](/home/ubuntu/PoS-iOS-audit-v1.2.7-evidence/live-gui.png).
+
+The deterministic demo path also rendered both English and Japanese UI states with synthetic earthquake/userquake content. The English and Japanese screenshots are [demo-en.png](/home/ubuntu/PoS-iOS-audit-v1.2.7-evidence/demo-en.png) and [demo-ja.png](/home/ubuntu/PoS-iOS-audit-v1.2.7-evidence/demo-ja.png).
+
+### Native live headless client
+
+The client connected to `p2pquake.ddo.jp:6910`, negotiated server version `0.32:EPSP_Server_CS:alpha_1`, listened on port `6911`, connected to multiple peers, and reached approximately 2,100 network peers. The live transcript is [live-client.out](/home/ubuntu/PoS-iOS-audit-v1.2.7-evidence/live-client.out).
+
+A pseudo-terminal session exercised the advertised ENTER action and Ctrl-C path. The client handled Ctrl-C and shutdown, but ENTER was attempted before a key had been allocated and produced:
+
+```text
+cannot send userquake: no key
+```
+
+This is recorded as a startup-state/UX observation rather than a confirmed protocol bug: the GUI later reached `Key status: allocated`, and no invalid packet or crash was observed. The complete pseudo-terminal transcript is [live-pexpect.log](/home/ubuntu/PoS-iOS-audit-v1.2.7-evidence/live-pexpect.log).
+
+### Disconnect, reconnect, and language toggle
+
+The visible toolbar controls were exercised in a live GUI session: Disconnect, reconnect, and the language toggle. The Japanese final state rendered correctly enough to switch the toolbar to `EN`, but the log contained repeated GLib critical assertions after the connection control sequence. The session artifacts are [live-controls.log](/home/ubuntu/PoS-iOS-audit-v1.2.7-evidence/live-controls.log) and [live-controls.png](/home/ubuntu/PoS-iOS-audit-v1.2.7-evidence/live-controls.png).
+
+The same issue was then reproduced without changing language, using only Disconnect followed by reconnect. The isolated reproduction produced one `g_io_channel_read_chars: assertion 'channel->is_readable' failed` message and left the application in a reconnecting/not-connected state. See [repro-disconnect.log](/home/ubuntu/PoS-iOS-audit-v1.2.7-evidence/repro-disconnect.log) and [repro-disconnect.png](/home/ubuntu/PoS-iOS-audit-v1.2.7-evidence/repro-disconnect.png).
+
+## Confirmed findings
+
+### F-01 — JSON pipe watch survives channel shutdown during Disconnect/reconnect
+
+**Severity:** Medium  
+**Category:** GUI lifecycle / connection controls  
+**Status:** Confirmed by repeated runtime reproduction  
+**Affected version:** v1.2.7
+
+#### Reproduction
+
+1. Launch the native ARM64 GUI against the live network.
+2. Wait for the window to connect.
+3. Click **Disconnect**.
+4. Click the same toolbar position again to reconnect.
+5. Observe stderr and the GUI state.
+
+Observed output includes:
+
+```text
+GLib-CRITICAL **: g_io_channel_read_chars: assertion 'channel->is_readable' failed
+```
+
+The assertion was reproduced with language unchanged and again during a language-toggle sequence. The application did not crash in the observed runs, but the GLib critical is a real invalid-lifecycle call and the UI can remain in a reconnecting/not-connected state. Repeated occurrences can also interfere with clean event-pipe processing and make later status/event handling unreliable.
+
+#### Root cause
+
+`cli_start()` creates a watch with:
+
+```c
+g_io_add_watch(st.cli_io, G_IO_IN | G_IO_HUP | G_IO_ERR,
+               on_json_input, NULL);
+```
+
+but does not retain the returned source ID. `cli_stop()` then shuts down and unreferences `st.cli_io`:
+
+```c
+g_io_channel_shutdown(st.cli_io, FALSE, NULL);
+g_io_channel_unref(st.cli_io);
+st.cli_io = NULL;
+```
+
+The watch is not explicitly removed before the channel is made non-readable. The stale source can invoke `on_json_input()` against the closed channel, where `g_io_channel_read_chars()` emits the assertion.
+
+#### Recommended fix
+
+Store the `g_io_add_watch()` return value in GUI state, for example `st.cli_watch_id`. At the start of `cli_stop()`, call `g_source_remove(st.cli_watch_id)` when nonzero and clear the ID before shutting down/unreferencing the channel. Also clear the ID when `on_json_input()` returns `FALSE`. Add a regression that performs repeated start/stop cycles under a GLib message handler and fails on critical assertions.
+
+## Non-findings and limitations
+
+- No crash, sanitizer finding, protocol corruption, or data-integrity issue was found in the complete automated suites.
+- The release archive is x86-64-only. On the ARM64 audit host it cannot be run directly, so the app was rebuilt natively from the included source. Users who install the archive on ARM64 still need an ARM64 package or a source rebuild.
+- The headless client’s `cannot send userquake: no key` response is a visible timing/availability condition, not classified as a defect because the key was not yet available and the GUI later reached the allocated state.
+- The Xvfb environment had no window manager; application-owned screenshots were used for reliable visual evidence. This does not affect the live network or application event-loop results.
+
+## Conclusion
+
+v1.2.7 is substantially covered by its regression suite and fixes the prior round-15/round-16 findings as claimed. The remaining actionable defect found through real user-style operation is the GUI JSON-channel lifecycle bug in the Disconnect/reconnect path. It should be fixed before treating v1.2.7 as release-clean.
+
+## Evidence directory
+
+All captured logs and screenshots are in [the v1.2.7 evidence directory](/home/ubuntu/PoS-iOS-audit-v1.2.7-evidence). The full static transcript is [static-results.log](/home/ubuntu/PoS-iOS-audit-v1.2.7-evidence/static-results.log).
