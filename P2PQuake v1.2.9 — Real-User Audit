@@ -1,0 +1,116 @@
+# P2PQuake v1.2.9 — Real-User Audit
+
+**Repository:** https://github.com/Niko-Iwamura/PoS-iOS  
+**Newest commit:** `47779c2` — `v129`  
+**Commit date:** 2026-12-06 19:31 +0700  
+**Package:** `P2PQuake-C-GTK3-1.2.9-linux-x86_64.zip`  
+**Test style:** everyday-user simulation, prioritizing what a very old, non-technical person can see, understand, click, and recover from.
+
+## Bottom line
+
+The newest build launched, connected to the real P2PQuake network, displayed live history, switched language, opened Settings, saved the language choice, and recovered from Disconnect/reconnect.
+
+I found one clear user-facing problem:
+
+> **The “Felt it!” button is enabled when the user has no report area selected and the status bar says `Key status: none`.** Settings visibly says `Your report area: Area unset`, yet the top-right button invites the user to submit a report. An older user could reasonably press it and expect the report to work, but the app has not been configured to identify the user’s area and has no key available.
+
+I did **not** press the live report button because doing so could publish a false earthquake report to the real network. The defect is already visible without submitting anything: the app presents an unavailable action as ready.
+
+## What I did as an ordinary user
+
+I used the newest commit rather than the previous v1.2.7 tree. The shipped archive contains x86-64 binaries, while the test computer is ARM64, so I rebuilt the included application normally and launched it through `run_gui.sh`. This is equivalent to using the application, not a test harness; the rebuild was only necessary for the computer’s processor type.
+
+I started the app with a clean configuration, waited for live data, read the status bar and history, pressed the obvious language button, opened Settings, looked through the visible Startup, Connection, and Felt it! pages, closed Settings with Escape, disconnected and reconnected, closed the app, and launched it again.
+
+## Successful user scenarios
+
+### First launch and live data
+
+The app connected to the live network and showed real history entries. One normal launch displayed approximately **2,257 connected peers and 4 direct peers**. The Japan map rendered correctly, and the status bar showed connection state, network size, direct peers, port, and key state.
+
+The first clean launch used Japanese labels, which appears intentional for this Japan-focused application. The top-right language button clearly showed `EN`.
+
+### Language switch and persistence
+
+Pressing the visible language button switched the main interface to English. The top bar changed to `P2PQuake`, `Help`, `Settings`, `Disconnect`, and `Felt it!`; the history and details panel also changed to English.
+
+After closing and reopening the application, English remained selected. The saved `gui.ini` contained `lang=en`, and a later English-first launch displayed English Settings labels and English event-log messages.
+
+### Settings
+
+The Settings window opened from the obvious top-bar button. Its tabs were reachable and readable:
+
+- Startup
+- Connection
+- Felt it!
+- Display
+
+The Connection page showed the listening port and inbound-peer options. The Felt it! page showed the report-area selector and the method of sending a report.
+
+### Disconnect and reconnect
+
+Disconnecting and reconnecting eventually recovered. After waiting through the reconnect period, the status returned to `Connected`, the peer count returned, and the app did not emit the repeated GLib critical errors found in the older v1.2.7 audit. The v1.2.7 JSON-channel lifecycle problem appears fixed in v1.2.9.
+
+## Confirmed finding
+
+### BUG-129-01 — “Felt it!” is offered with no report area and no key
+
+**Severity:** Medium usability problem; potentially high during a real earthquake because it affects the main user-report action.  
+**Category:** User guidance / disabled-state handling  
+**Status:** Confirmed by the visible UI; live submission intentionally not performed.
+
+#### What the user sees
+
+After a normal live launch, the top-right `Felt it!` button is visibly active. In Settings → Felt it!, the application simultaneously shows:
+
+```text
+Your report area       Area unset
+Selected: Area unset
+How to send            Top-right “Felt it!” button
+```
+
+The bottom status bar also showed:
+
+```text
+Key status: none
+```
+
+Thus the app offers a prominent reporting action even though the user has not selected a reporting area and the client has no usable key at that moment.
+
+#### Why this is a problem for an elderly user
+
+A very old user is likely to interpret an enabled, prominent button as ready to use. The screen does not say “choose your area first,” “wait for key allocation,” or “reporting is unavailable.” If the button fails, the user may believe they did something wrong or that their earthquake report was sent when it was not.
+
+#### Recommended fix
+
+Use one of these clear user-facing behaviors:
+
+1. Disable or grey out `Felt it!` whenever the report area is `Area unset` or `Key status: none`.
+2. If clicked while unavailable, show a large, plain message such as: `Choose your area in Settings and wait until Key status says allocated before sending a report.`
+3. Preferably select a valid area during first-run setup, or explain why an area is required.
+4. After key allocation, visibly change the action from unavailable to ready.
+
+The report button should never look ready when the app cannot identify or authenticate the report.
+
+## Not classified as bugs
+
+- The default Japanese interface is not classified as a defect for this Japan-focused application; the `EN` button is visible and the choice persists.
+- Reconnect was temporarily shown as `Connecting...` during recovery, but it returned to `Connected` after waiting. No crash or stale-channel assertion was observed in v1.2.9.
+- I did not submit a live Felt it! report, because that would create an external earthquake report and could mislead real users. The finding above is based on the contradictory visible state, not on a fabricated network event.
+- The x86-64 release package cannot run directly on this ARM64 audit computer. The source was rebuilt natively to test application behavior; this is a packaging/architecture limitation of the test environment and release archive.
+
+## Evidence
+
+Screenshots and logs are in [the v1.2.9 user evidence directory](/home/ubuntu/PoS-iOS-v1.2.9-user-evidence):
+
+- [Normal live launch](/home/ubuntu/PoS-iOS-v1.2.9-user-evidence/normal-live.png)
+- [English live state](/home/ubuntu/PoS-iOS-v1.2.9-user-evidence/english-clean.png)
+- [Felt it! settings page](/home/ubuntu/PoS-iOS-v1.2.9-user-evidence/felt-page-final.png)
+- [Connection settings page](/home/ubuntu/PoS-iOS-v1.2.9-user-evidence/connection-page-final.png)
+- [Post-reconnect state](/home/ubuntu/PoS-iOS-v1.2.9-user-evidence/after-reconnect-wait.png)
+- [English Settings and event log](/home/ubuntu/PoS-iOS-v1.2.9-user-evidence/english-settings.png)
+- [v1.2.9 release notes](/home/ubuntu/PoS-iOS-v1.2.9-user-evidence/FIXES-1.2.9.md)
+
+## Conclusion
+
+v1.2.9 is noticeably better than v1.2.7 from an everyday-user perspective: live connection works, language persistence works, Settings is reachable, and reconnect recovers cleanly. Before calling it user-safe, the application should make the `Felt it!` action unavailable—or explain exactly what the user must do—when the report area is unset or the key is unavailable.
