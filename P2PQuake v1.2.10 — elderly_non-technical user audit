@@ -1,0 +1,149 @@
+# P2PQuake v1.2.10 — elderly/non-technical user audit
+
+**Date tested:** 2026-12-06  
+**Repository:** `https://github.com/Niko-Iwamura/PoS-iOS`  
+**Commit:** `c6a1e377447c860c972b92b5d87ebb3dee2d6ffa` (`v1210`)  
+**Commit date:** 2026-12-06 20:14:14 +07:00  
+**Application:** P2PQuake-C-GTK3 1.2.10  
+**Test environment:** ARM64 Linux sandbox, native GCC/C11/GTK3 rebuild with `-Wall -Wextra`; live network session through the normal `run_gui.sh` launcher.
+
+## Executive result
+
+**Verdict: v1.2.10 fixes the important v1.2.9 user-facing readiness bug. I found no new user-facing defect during this real session.**
+
+In v1.2.9, the top-right **Felt it!** button looked available even though the application showed that no report area and no key were ready. That could make an elderly person believe an earthquake report had been sent when it had not.
+
+In v1.2.10, the button was visibly disabled from the first live launch. Hovering it produced a clear explanation, and the Settings → **Felt it!** page repeated the explanation next to the area selector. This is much safer: the application does not invite a report until its prerequisites are satisfied.
+
+I did not press the live reporting button, because that could publish a false earthquake report to the real network.
+
+## What I actually did as a normal user
+
+I used a clean configuration and started the program with the ordinary launcher. The application connected to the real P2PQuake network, showed live history, and displayed approximately **2,189–2,192 peers** and up to **3 direct peers** during the session.
+
+The first screen showed **Key status: none** and an inactive-looking **Felt it!** button. I hovered the button. The Japanese tooltip explained that the reporting area had not been selected and instructed the user to choose one in Settings → Felt it!.
+
+I opened Settings and selected the **Felt it!** page. It showed:
+
+- report area: **Area unset**;
+- an explicit sentence saying Felt it! cannot be used while the area is unset;
+- a straightforward dropdown containing ordinary Japanese regions.
+
+I opened the dropdown and selected **北海道 石狩 (Hokkaido Ishikari)**. The page immediately showed the selected area and saved `area=10` in `gui.ini`. The report button remained disabled because the live session still had **Key status: none**. That is correct: selecting an area alone must not pretend that reporting is ready.
+
+I disconnected using the top-bar control. The application changed to **Host: not connected**, showed zero direct peers, and kept the report action unavailable. I then reconnected. The client restarted with `--area=010`, joined the network again, and recovered to approximately **2,192 peers** after about 23 seconds. The event log showed the new client start and network join.
+
+Finally, I launched the application again through `run_gui.sh`. The selected area persisted: `gui.ini` still contained `area=10`, and the new client again started with `--area=010`. After startup it reconnected and displayed approximately **2,192 peers**.
+
+## Findings
+
+### BUG-129-01: fixed — Felt it! no longer looks ready when it is not ready
+
+**Observed in v1.2.9:** the action was enabled while the area was unset and the key status was none. The old behavior could mislead a user into believing a report was sent.
+
+**Observed in v1.2.10:** the action was disabled on first launch, with both a hover explanation and an always-visible Settings explanation. The control remained disabled when the area was selected but the key was still unavailable. This prevents a false impression of success.
+
+**Status:** fixed and confirmed in a real live session.
+
+### BUG-129-02: fixed in the tested path — selected area survives the running-client lifecycle
+
+The v1.2.10 release notes describe forwarding a changed area to the running client using the `AREA nnn` protocol. In the live session, selecting Hokkaido Ishikari saved `area=10`; after disconnect/reconnect, the new client started with `--area=010`, and after relaunch the same area was still used. This confirms the user-visible area selection, persistence, and reconnect path are coherent.
+
+The GUI did not expose the client's internal `report area changed` message in its event log, and the key was unavailable, so I intentionally did not attempt a real report merely to inspect the server-side result. The repository's round-19 regression report separately documents the direct `AREA 010` forwarding gate.
+
+**Status:** no user-facing failure found; the claimed fix is consistent with the observed lifecycle.
+
+## No new bugs found
+
+I did not find a new defect in the tested scenarios:
+
+- clean launch and live network join;
+- live earthquake history display;
+- disabled reporting control when prerequisites were missing;
+- clear disabled-state guidance in both tooltip and Settings;
+- choosing and saving a report area;
+- disconnect and reconnect;
+- recovery to the live network;
+- persistence of the selected area across relaunch.
+
+The default Japanese interface is not classified as a bug: an English toggle is visible in the top bar. The temporary **Connecting…** state during reconnect is also not a bug because the application recovered normally.
+
+## Important limitation
+
+The public release archive is named `P2PQuake-C-GTK3-1.2.10-linux-x86_64.zip`, but this audit host is ARM64. Therefore I rebuilt the sources natively for ARM64 and tested that native build rather than executing the x86-64 release binary. The source behavior and package metadata were still inspected, but a separate x86-64 machine should perform a final release-binary smoke test before broad distribution.
+
+Also, because this was a real network and not a simulated earthquake, I did not press **Felt it!** and did not test a successful signed report. That was deliberate to avoid publishing false data.
+
+## Evidence
+
+The stable evidence directory is [`PoS-iOS-v1.2.10-user-evidence`](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence). Key screenshots:
+
+- [Initial live launch](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/initial.png)
+- [Disabled Felt it! tooltip](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/hover-felt.png)
+- [Settings → Felt it! with Area unset](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/settings-yureta.png)
+- [Area selected: Hokkaido Ishikari](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/area-selected.png)
+- [Disconnected state](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/disconnected.png)
+- [Recovered connection](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/reconnected-23s.png)
+- [Fresh relaunch with persisted area](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/relaunch-connected.png)
+- [Launcher log](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/launch.log)
+- [Native ARM64 build log](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/2026-12-06_13-17-17_697249_409.txt)
+
+## Release information
+
+The extracted package reported version `1.2.10`. The repository was clean at commit `c6a1e377447c860c972b92b5d87ebb3dee2d6ffa`. The tested release archive SHA-256 was:
+
+```text
+4fc068a6b466de360008368c516b4675fd1f8c52cbf6831a0b4f77d44304263a
+```
+
+The repository's supplied v1.2.10 test report claims 76/76 automated gates pass, including the round-19 GUI gating tests and the AREA protocol gate. This audit adds the requested ordinary-user runtime exercise against the live network.
+
+
+# Additional test-network exercise: earthquake, tsunami, cancellation, and garbled data
+
+**Added:** 2026-12-06  
+**Method:** isolated local Xvfb display using the application’s built-in `--demo-forged` synthetic event stream, followed by the repository’s hermetic fake-server regression suite. No live earthquake report or real public event was generated.
+
+## What an extremely old user would see
+
+The synthetic session presented a normal earthquake, several user reports, an emergency earthquake alert, a tsunami advisory, a tsunami cancellation, and failed-signature events. I ran it in English so the wording could be judged directly.
+
+- **Earthquake:** the history list gained an earthquake entry and the map/detail areas updated. The userquake evaluation showed “6 reports,” “97%,” and a simple per-area confidence display. This is informative but still technical; an elderly user may not know what “97% confidence” or “0.32/sec” means.
+- **Emergency earthquake alert:** a large red banner said **EMERGENCY EARTHQUAKE ALERT (simple)**. The details named the epicenter and the regions expecting strong shaking. This was prominent and understandable.
+- **Tsunami advisory:** the detail panel clearly said **Tsunami advisory (up to 1 m)** and gave plain advice: stay out of the sea and away from river mouths.
+- **Tsunami cancellation:** the history entry was named **Tsunami cancelled**, and the detail text said **Tsunami forecast has been cancelled.** It did not look like a new active tsunami warning. The regression log also confirmed that cancellation is parsed as a cancellation and rendered as such.
+- **Failed or garbled-looking signed data:** the UI used very strong wording: **SIGNATURE FAILED — DO NOT BELIEVE THIS** and **SIGNATURE INVALID — DO NOT BELIEVE THIS**. The item was visibly labeled `[UNVERIFIED]` in history. This is safe behavior for a non-technical user: the data is not silently presented as official.
+
+A minor usability concern is that the red emergency-earthquake banner remains visible while the user selects a later tsunami or cancellation entry. This appears to represent a simultaneous still-active alert rather than a parser error, and the selected detail panel is correct, but an extremely old user could wonder whether the red banner is current, cancelled, or merely historical. I did not classify this as a confirmed bug because the application is showing two different alert types at once and the selected detail clearly identifies the tsunami cancellation.
+
+## Garbled and malformed data checks
+
+The hermetic fake server injected the following hostile or damaged inputs:
+
+- malformed earthquake expiry;
+- comma-less earthquake summary;
+- NaN/∞ and out-of-range coordinates;
+- forged earthquake, tsunami, EEW, and userquake signatures;
+- duplicate forged userquake;
+- malformed and cancelled tsunami data;
+- obsolete protocol data and failed handshakes;
+- reserved relay codes.
+
+All relevant checks passed: malformed expiry was dropped, forged userquake data did not become a userquake event, invalid coordinates were sanitized, no NaN/∞ appeared in the JSON stream, forged tsunami data was rendered as invalid, cancellations were correctly identified, and the client did not crash under ASan/UBSan. The fake-peer log recorded the injected cases and successful relay behavior.
+
+The complete suite exited with one failed **test-harness gate**, not an application crash or event-handling failure: the round-18 script expects descriptor 0 to be read-only when checking `--json-fd 0`, but this interactive shell exposes descriptor 0 as read/write. The client therefore correctly accepted descriptor 0. Direct reproduction emitted normal JSON and exited cleanly. The surrounding descriptor tests passed, including rejection of unopened fd 77, acceptance of stdout fd 1, and clear error wording. This should be fixed in the test harness so it explicitly opens stdin read-only before asserting rejection; it is not an elderly-user defect in the GUI.
+
+## Additional evidence
+
+The test-network evidence is in [`test-network`](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/test-network):
+
+- [Earthquake screen](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/test-network/01-started-earthquake.png)
+- [Userquake evaluation](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/test-network/02-userquake-evaluation.png)
+- [Emergency earthquake and tsunami sequence](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/test-network/03-eew-tsunami.png)
+- [Tsunami cancellation](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/test-network/04-tsunami-cancelled.png)
+- [Failed-signature earthquake](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/test-network/05-invalid-signature.png)
+- [Verified active tsunami detail](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/test-network/08-active-tsunami-selected.png)
+- [Failed-signature tsunami detail](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/test-network/07-invalid-tsunami-selected.png)
+- [Fake-peer injection log](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/test-network/fakepeer.log)
+- [Client malformed-data log](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/test-network/client.log)
+- [Full regression output](/home/ubuntu/PoS-iOS-v1.2.10-user-evidence/test-network/full-regression.log)
