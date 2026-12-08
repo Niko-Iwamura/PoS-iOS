@@ -1,0 +1,893 @@
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/README-C.md r26new/P2PQuake-C-GTK3/README-C.md
+--- r26apply/P2PQuake-C-GTK3/README-C.md	2026-12-04 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/README-C.md	2026-12-04 00:00:00.000000000 +0000
+@@ -44,6 +44,31 @@
+ disconnect / language buttons from the top bar — the Windows
+ MainWindow has none of those).
+ 
++## What's new in v1.3.2
++
++* **v1.3.1 persona-test fixes** (`BUGREPORT-1.3.1-persona-255yo.md`;
++  details in `docs/FIXES-1.3.2.md`):
++  * **BUG-131-01 post-send feedback** — clicking 揺れた！ / Felt it!
++    now shows the same modal message as the Windows client
++    (「地震感知情報を発信しました。」 / "Your earthquake report has
++    been sent.", `Program.cs Window_OnUserquake`).  No pre-send
++    confirmation is added because the Windows client has none
++    (`MainWindow.xaml.cs ShakeButton_Click` sends immediately); the
++    button stays greyed out with an explaining tooltip while a report
++    cannot be sent.
++  * **BUG-131-02 malformed 551 summaries dropped** — a 551 whose
++    summary is not exactly 11 comma-separated fields with numeric
++    tsunami/kind fields never becomes a history row, matching
++    `PeerManager.RaiseEarthquakeEvent` (`abstracts.Length != 11` /
++    `int.Parse`).  The truncated 「12時34分頃 ? ? M?」 and empty-body
++    rows from the v1.3.1 test are gone; structurally valid forged
++    packets keep the red ✗ badge and SIGNATURE FAILED banner.
++  * **Recorded, not changed** — the report's English-wording items
++    (P-01, P-05) are language work, and P-02/P-04/P-06 match the
++    Windows client exactly (the Windows list item is time + destination
++    only, 「接続なし」 + 「ポート: 開放」 + 「N ピア」 is the Windows
++    state pair, and Settings opens on 起動 in both).
++
+ ## What's new in v1.3.1
+ 
+ * **v1.3.0 user-audit fixes** (BUGREPORT-1.3.0; details in
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/VERSION r26new/P2PQuake-C-GTK3/VERSION
+--- r26apply/P2PQuake-C-GTK3/VERSION	2026-12-04 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/VERSION	2026-12-04 00:00:00.000000000 +0000
+@@ -1 +1 @@
+-1.3.1
++1.3.2
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/docs/EVIDENCE-1.3.2-551-gate.txt r26new/P2PQuake-C-GTK3/docs/EVIDENCE-1.3.2-551-gate.txt
+--- r26apply/P2PQuake-C-GTK3/docs/EVIDENCE-1.3.2-551-gate.txt	1970-01-01 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/docs/EVIDENCE-1.3.2-551-gate.txt	2026-12-04 00:00:00.000000000 +0000
+@@ -0,0 +1,31 @@
++Live fake-network evidence for BUG-131-02 (v1.3.2, 2026-12-08)
++Run: fake_server.py 9995 + scenario_peer.py (31 packets, GAP=1) + epsp_client
++Binary: work/fix-1.2.2/epsp_client (VERSION 1.3.2), connect shim -> 127.0.0.1:9995
++
++--- client log (excerpt) ---
++[06:02:24] peer id assigned — network size: 100
++[06:02:50] 551 ignored: malformed summary (6 fields)
++[06:02:51] 551 ignored: malformed summary (3 fields)
++[06:02:52] 551 ignored: malformed summary (1 fields)
++[06:03:19] bye (stats: rx_551=13 rx_552=7 rx_555=0 rx_561=6 relay=0 dup=0 bad_sig=26)
++
++--- earthquake events emitted to the GUI (JSON) ---
++  occurred='12時34分頃' epicenter='紀伊半島沖' sig_ok=False
++  occurred='3日17時40分' epicenter='能登半島沖' sig_ok=False
++  occurred='12時34分頃' epicenter='紀伊半島沖' sig_ok=False
++  occurred='3日17時40分' epicenter='インドネシア、スマトラ南部' sig_ok=False
++  occurred='12時34分頃' epicenter='' sig_ok=False
++  occurred='12譎?34蛻?鬆?' epicenter='邏?莨雁濠蟲ｶ豐?' sig_ok=False
++  occurred='12時34分頃' epicenter='&lt;script&gt;' sig_ok=False
++  occurred='12時34分頃' epicenter='Test' sig_ok=False
++  occurred='12時34分頃' epicenter='紀伊半島沖' sig_ok=False
++  occurred='12' epicenter='A' sig_ok=False
++
++The three ignored packets are the reporter's exact P-07 rows:
++  6 fields  GARBLE-random-high-bytes   -> the "?≠ヤ??㊧炎旧克署葬灯楓利…" mojibake row
++  3 fields  GARBLE-truncated-summary   -> the "12時34分頃 ? ? M?" row
++  1 field   GARBLE-empty-body          -> the bare "?" row
++The remaining 10 events have the official 11-field shape.  Windows
++PeerManager.RaiseEarthquakeEvent emits those too (the mojibake ones are
++signed test packets decoded CP932 -> UTF-8, exactly as the reference
++client decodes them); they are not a defect of this port.
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/docs/FIXES-1.3.2.md r26new/P2PQuake-C-GTK3/docs/FIXES-1.3.2.md
+--- r26apply/P2PQuake-C-GTK3/docs/FIXES-1.3.2.md	1970-01-01 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/docs/FIXES-1.3.2.md	2026-12-04 00:00:00.000000000 +0000
+@@ -0,0 +1,194 @@
++# FIXES 1.3.2 (round 26 — v1.3.1 persona-report fixes)
++
++**Date:** 2026-12-08
++**Scope:** the user's `BUGREPORT-1.3.1-persona-255yo.md` (the `v131 test`
++upload, commit `295511e`) — a "255-year-old, English-reading, no computer
++knowledge" persona test of v1.3.1.  The report lists P-01..P-07 plus two
++"still open" items.  Per the release instruction, **only code bugs** are
++fixed here; English-language wording issues are recorded but not changed.
++Source of truth for every decision: the WPF client (`work/epspcs`,
++`WpfClient`) and the v0.35.13 binary.
++
++## Item classification
++
++| Item | Kind | Decision |
++| --- | --- | --- |
++| P-01 English mode half translated | English-language | **Not changed** (out of scope); the JA/EN area and grade tables already exist, the raw packet text is a translation gap, not a code defect |
++| P-02 list wording jargon; tsunami flag absent from list | English wording + Windows parity | **Not changed** — the Windows list item is time + destination only and carries no tsunami flag either (`Information.xaml:20-40`) |
++| P-03 "Felt it!" sends with no confirmation | Code (missing Windows feedback) | **Fixed — BUG-131-01**: the Windows post-send message is now shown; no pre-send confirmation is added because Windows has none |
++| P-04 "No connection" tab vs "Port: open / 3 peers" | Windows parity | **Not changed** — the reference client shows exactly the same pair (proof below) |
++| P-05 real-network history wording | English-language | **Not changed** |
++| P-06 Settings opens on the Startup tab | Windows parity | **Not changed** — `Setting.xaml` opens on 起動 (Boot) too |
++| P-07 garbled data shown as-is in the list | Code (Windows drops malformed summaries) | **Fixed — BUG-131-02**: a 551 summary that is not exactly 11 fields with numeric tsunami/kind never becomes a row |
++| Still open: backfill contacts api.p2pquake.net | Documented parity | **Not changed** (`P2PQ_NO_BACKFILL=1` opt-out; Windows `ReadHistories` uses the same URL) |
++| Still open: window 1180x720 / compact text | Parity / cosmetic | **Not changed** (Windows default is 800x480) |
++
++## BUG-131-01: the report is sent — tell the user, like Windows
++
++**Reported (P-03).** The Felt-it! button is the boldest, always-visible
++control; one click sends a real user report to the network and the app
++shows no confirmation or feedback.  A confused user can broadcast a false
++report without knowing it.
++
++**Windows behaviour (code proof).**  The reference client has **no
++pre-send confirmation**: `MainWindow.xaml.cs:85-88` is
++
++```csharp
++private void ShakeButton_Click(object sender, RoutedEventArgs e)
++{
++    SendUserquake();
++}
++```
++
++and `SendUserquake()` (`MainWindow.xaml.cs:40-44`) raises `OnUserquake`
++directly.  What Windows does have is **feedback after the send**:
++`Program.cs:582-586`
++
++```csharp
++private static void Window_OnUserquake(object sender, EventArgs e)
++{
++    client.SendUserquake();
++    MessageBox.Show("地震感知情報を発信しました。", "P2P地震情報",
++        MessageBoxButton.OK, MessageBoxImage.Information);
++}
++```
++
++**Root cause.**  Our `on_yureta()` wrote the equivalent sentence
++「感知情報を発信しました (%s)」 only to the in-app event log
++(`epsp_gui.c` `LOG_JA_EN`).  A first-time user who never opens the log
++pane sees nothing at all after clicking.
++
++**Fix.**  After the successful write to the client pipe, `on_yureta()`
++now shows the same modal message as Windows:
++
++```c
++GtkWidget *sent = gtk_message_dialog_new(GTK_WINDOW(ui.win),
++    GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_INFO,
++    GTK_BUTTONS_OK, "%s",
++    L("地震感知情報を発信しました。",
++      "Your earthquake report has been sent."));
++gtk_dialog_run(GTK_DIALOG(sent));
++gtk_widget_destroy(sent);
++dialog_run_unwind();   /* FINDING-131-09 */
++```
++
++The tray-menu path (`on_tray_shake`) calls the same handler, so both
++entry points give the same feedback.  **A pre-send confirmation is
++deliberately NOT added**: the Windows client has none, and the user asked
++for Windows behaviour.  The button stays greyed out with an explaining
++tooltip when a report cannot actually be sent (`uq_report_ready()`),
++unchanged from v1.2.11 (BUG-129-01).
++
++## BUG-131-02: malformed 551 summaries never become history rows
++
++**Reported (P-07).**  The fake-network run showed rows such as
++`?  ?  M?`, `12時34分頃 ? ? M?` and mojibake like
++`?≠ヤ??㊧炎旧克署葬灯楓利…`.  They are marked ✗ / 「–」, but to a lay
++user the program looks broken.
++
++**Windows behaviour (code proof).**  `PeerManager.RaiseEarthquakeEvent`
++accepts a 551 only when the summary has **exactly 11 comma-separated
++fields** and fields 2 (tsunami) / 3 (kind) are numeric:
++
++```csharp
++string[] abstracts = packet.Data[2].Split(',');
++if (abstracts.Length != 11)
++{
++    return;                                   // no event, no row
++}
++e.TsunamiType = (DomesticTsunamiType)int.Parse(abstracts[2]);
++e.InformationType = (QuakeInformationType)int.Parse(abstracts[3]);
++```
++
++(`Client/Peer/Manager/PeerManager.cs:180-189`.)  A truncated or
++non-numeric summary therefore never reaches `OnEarthquake`, and
++`MediatorContext.cs:129` additionally suppresses every event whose
++signature is invalid when verification is on:
++
++```csharp
++peerContext.OnEarthquake += (s, e) => { if (!Verification || e.IsValid) { OnEarthquake(s, e); } };
++```
++
++**Root cause.**  Our `on_earthquake()` accepted *any* number of summary
++fields (`nf`), substituted `"?"` for missing ones and emitted the event
++to the GUI unconditionally.  The three-field 「12時34分頃,3,0」 packet
++and the empty-body packet became rows.
++
++**Fix.**  New `quake_summary_valid()` in `epsp_client.c`:
++
++```c
++static bool quake_summary_valid(const slice_t *f, int nf)
++{
++    return nf == 11 && slice_is_digits(f[2]) && slice_is_digits(f[3]);
++}
++```
++
++`on_earthquake()` applies it immediately after `split_bytes()`, before
++the first allocation and before `emit_jsonf()`.  A failing packet is
++logged (`551 ignored: malformed summary (N fields)`) and dropped — no
++console quake block, no JSON event, no history row.
++
++**What is intentionally kept.**  A *structurally valid* packet whose
++signature fails is still shown with the red ✗ badge and the
++`SIGNATURE FAILED — DO NOT BELIEVE THIS` banner.  This is a deliberate
++security divergence from Windows (which suppresses it when verification
++is on): the persona report lists the red `SIGNATURE FAILED` banner
++under "Good", and it
++is the only way a user can see that a forged packet arrived.  Windows
++displays a validly-signed 11-field packet verbatim even when its text is
++mojibake (it decodes the CP932 bytes as-is), so the remaining mojibake
++rows in the report's signed test packets are Windows behaviour, not a
++defect; the unreadable *truncated* rows are gone.
++
++## P-04: "No connection" with "Port: open / 3 peers" — Windows parity
++
++**Reported.**  The tab says "No connection" while the top-right says
++"Port: open  3 peers"; "3 peers" is the network size, not connections.
++
++**Windows behaviour (code proof).**  The status tab uses
++`ChoiceByState`, which returns 「接続なし」 when the state is
++ConnectedState but `client.Connections == 0`
++(`Program.cs:700-708`).  The port label is set to 開放/未開放 whenever
++the state is ConnectedState (`Program.cs:669-673`), and the peer label
++is the last areapeers total (`Program.cs:596-601`):
++
++```csharp
++var portStatus = "-";
++if (client.ReadonlyState.GetType().Name == "ConnectedState")
++{
++    portStatus = client.IsPortOpened ? "開放" : "未開放";
++}
++...
++viewModel.NumberOfPeersLabel = $"{client.PeerCount} ピア";
++```
++
++So the exact pair 「接続なし」 + 「ポート: 開放」 + 「N ピア」 is what
++the reference client shows after every peer drops.  Our v1.3.1 top bar
++already mirrors these three sources (`epsp_gui.c`
++`update_status_widgets()`); no change is made.
++
++## P-06: Settings opens on the Startup tab — Windows parity
++
++`Setting.xaml:29-34` marks the 起動 (Boot) item `IsSelected="True"`,
++and its panel (`Setting.xaml:56-65`) holds the same three toggles: start
++at login, start minimized, auto-update.  Our dialog opens on the same
++tab with the same three rows; only the auto-update toggle is greyed
++because the Linux build has no updater.  Not a code defect.
++
++## Test gates added
++
++- `tests/unit_round26_client.c` — R26-A: the 551 gate accepts the
++  official 11-field layouts (including 震度速報 with empty
++  epicenter/magnitude) and rejects 3-field, empty, 12-field,
++  non-numeric-tsunami, non-numeric-kind, empty-tsunami and empty-kind
++  summaries; R26-B: the `slice_is_digits` primitives.  ASan+UBSan clean.
++- `tests/unit_round26_gui.c` — R26-C: with the exact
++  `uq_report_ready()` preconditions set, `on_yureta()` writes the report
++  byte to the client pipe AND shows the modal post-send message; a
++  timer answers the dialog so the test can assert both facts.
++- `tests/round26_regress.sh` — builds and runs both units under
++  ASan+UBSan (the GUI one on Xvfb), plus source gates S1 (the 551 gate
++  precedes the first allocation and the JSON emit in `on_earthquake`),
++  S2 (the Windows post-send message is a modal dialog after the write in
++  `on_yureta`), S3 (no pre-send confirmation was added).  Wired into
++  `tests/run_tests.sh`.
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/docs/TEST-REPORT-1.3.2.md r26new/P2PQuake-C-GTK3/docs/TEST-REPORT-1.3.2.md
+--- r26apply/P2PQuake-C-GTK3/docs/TEST-REPORT-1.3.2.md	1970-01-01 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/docs/TEST-REPORT-1.3.2.md	2026-12-04 00:00:00.000000000 +0000
+@@ -0,0 +1,108 @@
++# TEST REPORT 1.3.2 (round 26 — v1.3.1 persona-report fixes)
++
++**Date:** 2026-12-08
++**Tree:** `work/fix-1.2.2` @ VERSION 1.3.2
++**Suite:** `tests/run_tests.sh` (full acceptance suite, round-26 block
++wired in)
++**Host:** x86-64 Linux sandbox, GCC 14.2.0, bundled GTK3 root,
++Xvfb + python-xlib for the behavioral probes
++
++## 1. Full acceptance suite — 83/83 PASS
++
++`ALL TESTS PASSED`, zero FAIL lines, including:
++
++```
++  PASS: JST round-trip + strict time grammar
++  PASS: CLI validation (9 checks)
++  PASS: dedupe cap, audio lock, round-5 units
++  PASS: hermetic fake-network test (26 checks)
++  PASS: scenario A/B/C (obsolete server, empty 155, dial top-up)
++  PASS: round-7/9/10 regressions
++  PASS: NUnit ports (26 + 18 + 69 checks)
++  PASS: round-15/16/17/18/19/20 regressions
++  PASS: round-21 elderly-audit round: demo spawn guard, layout, labels, min size
++  PASS: round-22 fake-network audit round / round-23 tsunami row + backfill parity
++  PASS: round-24 Phase 2 shell parity: 状態 page, tray icon, toast activation
++  PASS: round-25 v1.3.0 audit: unified state, bare values, NavigationView bar, areapeers filter
++  PASS: round-26 v1.3.1 persona fixes: post-send feedback, 551 summary gate   <- NEW
++  PASS: round-12 launcher arch gate
++  PASS: Windows parity gate (14 manifest checks, v0.35.13)
++  PASS: strict build (F-03 profile): all 5 sources warning-free
++```
++
++83 PASS lines total (82 prior + the round-26 block).  One prior gate
++was re-pinned, not regressed: round-19's R19-E calls `on_yureta()` in
++the READY state to assert the pipe write; since v1.3.2 that call also
++shows the Windows post-send modal message, so the test now installs a
++timer that answers the dialog before asserting the write.  The
++assertion itself (exactly one `\n` byte) is unchanged.
++
++## 2. Round-26 block detail (`tests/round26_regress.sh`)
++
++```
++== unit_round26_client (551 summary gate, ASan+UBSan) ==
++  PASS: round-26 client units (R26-A/B) — ASan+UBSan clean
++  PASS: BUG-131-02 truncated-summary case executed
++  PASS: BUG-131-02 field-count case executed
++== unit_round26_gui (post-send dialog, ASan+UBSan) ==
++  PASS: round-26 GUI unit (R26-C) — ASan+UBSan clean
++  PASS: BUG-131-01 post-send dialog executed
++  PASS: BUG-131-01 dialog screenshot captured (screenshots/post_send_dialog_132.png)
++== S1: 551 gate sits before allocation/emit in on_earthquake ==
++  PASS: on_earthquake: gate < first allocation < emit_jsonf
++== S2: Windows post-send message after a successful write ==
++  PASS: on_yureta: modal 「地震感知情報を発信しました。」 after the send
++== S3: no pre-send confirmation in on_yureta ==
++  PASS: on_yureta: no confirmation step before write (Windows parity)
++ROUND-26 REGRESSION: ALL PASSED
++```
++
++Unit detail:
++
++- **R26-A** the 551 gate accepts the official 11-field layouts
++  (normal quake, tsunami=1 + kind=4, 震度速報 with empty
++  epicenter/magnitude) and rejects the 3-field truncated summary, the
++  empty body, a 12-field summary, non-numeric tsunami, non-numeric
++  kind, empty tsunami and empty kind.
++- **R26-B** `slice_is_digits` primitives (digits, empty, mixed).
++- **R26-C** with the exact `uq_report_ready()` preconditions set,
++  `on_yureta()` writes the report byte to the client pipe AND shows
++  the modal post-send message; the harness answers it from a timer.
++
++## 3. Live fake-network evidence for BUG-131-02
++
++A real `epsp_client` (VERSION 1.3.2, connect shim to a local fake
++directory server) received the reporter's 31-packet scenario
++(`scenario_peer.py`, GAP = 1 s).  Full excerpt:
++`docs/EVIDENCE-1.3.2-551-gate.txt`.
++
++```
++[06:02:24] peer id assigned — network size: 100
++[06:02:50] 551 ignored: malformed summary (6 fields)
++[06:02:51] 551 ignored: malformed summary (3 fields)
++[06:02:52] 551 ignored: malformed summary (1 fields)
++[06:03:19] bye (stats: rx_551=13 rx_552=7 rx_555=0 rx_561=6 relay=0 dup=0 bad_sig=26)
++```
++
++The three ignored packets are exactly the reporter's P-07 rows:
++the 6-field `GARBLE-random-high-bytes` packet (the
++`?≠ヤ??㊧炎旧克署葬灯楓利…` mojibake row), the 3-field truncated
++summary (`12時34分頃 ? ? M?`) and the empty body (`?`).  They no
++longer produce a console quake block, a JSON event or a history row.
++The remaining 10 earthquake events have the official 11-field shape;
++the reference client emits those too.
++
++## 4. Visual check — BUG-131-01
++
++`screenshots/post_send_dialog_132.png` (captured by the GUI unit on
++Xvfb): the modal dialog reads 「地震感知情報を発信しました。」 with an
++OK button, the same message the Windows client shows in
++`Program.cs Window_OnUserquake`.
++
++## 5. Version and build
++
++- `VERSION` = 1.3.2; `epsp_common.h` fallback = 1.3.2.
++- `make clean && make` rebuilt `epsp_client` and `epsp_gui`; both
++  binaries embed `1.3.2` (checked with `strings`).
++- The full suite's strict F-03 build gate reports all 5 sources
++  warning-free.
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/epsp_client.c r26new/P2PQuake-C-GTK3/epsp_client.c
+--- r26apply/P2PQuake-C-GTK3/epsp_client.c	2026-12-04 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/epsp_client.c	2026-12-04 00:00:00.000000000 +0000
+@@ -94,6 +94,27 @@
+     return n < max ? n : max;
+ }
+ 
++/* true when the slice is a non-empty run of ASCII digits — the
++ * int.Parse precondition Windows applies to 551 fields 2 and 3
++ * (PeerManager.RaiseEarthquakeEvent: int.Parse(abstracts[2/3])).    */
++static bool slice_is_digits(slice_t s)
++{
++    if (!s.n) return false;
++    for (size_t i = 0; i < s.n; i++)
++        if (s.p[i] < '0' || s.p[i] > '9')
++            return false;
++    return true;
++}
++
++/* BUG-131-02: the exact 551 summary shape Windows accepts before it
++ * raises an earthquake event — 11 comma-separated fields, numeric
++ * tsunami (2) and kind (3).  Everything else is dropped silently by
++ * the reference client (abstracts.Length != 11 / int.Parse throws). */
++static bool quake_summary_valid(const slice_t *f, int nf)
++{
++    return nf == 11 && slice_is_digits(f[2]) && slice_is_digits(f[3]);
++}
++
+ /* ---------------------------------------------------- forward decls ----- */
+ 
+ static void *peer_reader_thread(void *arg);
+@@ -1895,6 +1916,17 @@
+      * block below read wild pointers (remote DoS).                        */
+     slice_t f[12] = { { NULL, 0 } };
+     int nf = split_bytes(summary, slen, ',', f, 12);
++    /* BUG-131-02 (Windows parity, PeerManager.RaiseEarthquakeEvent):
++     * the reference accepts a 551 only when the summary is EXACTLY 11
++     * comma-separated fields and fields 2 (tsunami) / 3 (kind) are
++     * numeric int.Parse targets.  A truncated or garbage summary never
++     * raises an event there, so it must not become a history row here
++     * either (the v1.3.1 persona test saw "12時34分頃 ? ? M?" and
++     * mojibake rows).  The check runs BEFORE any allocation/emit.     */
++    if (!quake_summary_valid(f, nf)) {
++        LOGW(cs, "551 ignored: malformed summary (%d fields)", nf);
++        return;
++    }
+     char *occurred    = nf > 0 ? cp932_to_utf8(f[0].p, f[0].n) : strdup("?");
+     char *scale       = nf > 1 ? cp932_to_utf8(f[1].p, f[1].n) : strdup("?");
+     char *tsunami     = nf > 2 ? cp932_to_utf8(f[2].p, f[2].n) : strdup("?");
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/epsp_common.h r26new/P2PQuake-C-GTK3/epsp_common.h
+--- r26apply/P2PQuake-C-GTK3/epsp_common.h	2026-12-04 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/epsp_common.h	2026-12-04 00:00:00.000000000 +0000
+@@ -30,7 +30,7 @@
+  * the VERSION file so a release bump is a single edit; the fallback
+  * below only serves out-of-Makefile builds (keep it in sync). */
+ #ifndef EPSP_SOFTWARE_VERSION
+-#define EPSP_SOFTWARE_VERSION   "1.3.1"
++#define EPSP_SOFTWARE_VERSION   "1.3.2"
+ #endif
+ 
+ /* Oldest protocol generation we still talk to.  Matches the Windows
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/epsp_gui.c r26new/P2PQuake-C-GTK3/epsp_gui.c
+--- r26apply/P2PQuake-C-GTK3/epsp_gui.c	2026-12-04 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/epsp_gui.c	2026-12-04 00:00:00.000000000 +0000
+@@ -4314,6 +4314,26 @@
+         st.uqs[0].ts = (double)time(NULL);
+         if (st.nuqs < 100) st.nuqs++;
+         queue_map_redraw();
++        /* BUG-131-01 (Windows parity): the reference client sends the
++         * report with NO confirmation step (MainWindow.xaml.cs
++         * ShakeButton_Click -> SendUserquake -> OnUserquake, no dialog),
++         * then tells the user it happened:
++         * Program.cs Window_OnUserquake shows the modal
++         * 「地震感知情報を発信しました。」 AFTER client.SendUserquake().
++         * Our port used to write that sentence only to the in-app log,
++         * which a first-time user never opens — the v1.3.1 persona test
++         * therefore saw one click send a real report with no visible
++         * feedback.  Show the same message after the same action; a
++         * pre-send confirmation is deliberately NOT added because the
++         * Windows client has none.                                          */
++        GtkWidget *sent = gtk_message_dialog_new(GTK_WINDOW(ui.win),
++            GTK_DIALOG_DESTROY_WITH_PARENT, GTK_MESSAGE_INFO,
++            GTK_BUTTONS_OK, "%s",
++            L("地震感知情報を発信しました。",
++              "Your earthquake report has been sent."));
++        gtk_dialog_run(GTK_DIALOG(sent));
++        gtk_widget_destroy(sent);
++        dialog_run_unwind();   /* FINDING-131-09 */
+     } else {
+         /* BUG-129-01: backstop (the button is insensitive while not
+          * ready, so this only fires on a raced state) — say exactly
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/tests/round26_regress.sh r26new/P2PQuake-C-GTK3/tests/round26_regress.sh
+--- r26apply/P2PQuake-C-GTK3/tests/round26_regress.sh	1970-01-01 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/tests/round26_regress.sh	2026-12-04 00:00:00.000000000 +0000
+@@ -0,0 +1,123 @@
++#!/bin/bash
++# round26_regress.sh — round-26 (v1.3.2) fixes for the user's
++# BUGREPORT-1.3.1-persona-255yo.md findings (commit 295511e "v131 test"):
++#
++#   unit_round26_client.c  R26-A BUG-131-02: the 551 summary gate —
++#                          exactly 11 comma-separated fields, numeric
++#                          tsunami (2) and kind (3), exactly the shape
++#                          Windows PeerManager.RaiseEarthquakeEvent
++#                          accepts before raising an event.  Truncated /
++#                          garbage summaries never become rows.
++#                          R26-B slice_is_digits primitives.
++#
++#   source gates           S1  on_earthquake applies the gate BEFORE the
++#                              first allocation and the JSON emit
++#                          S2  on_yureta shows the Windows post-send
++#                              message 「地震感知情報を発信しました。」
++#                              in a modal dialog after the write
++#                          S3  on_yureta has NO pre-send confirmation
++#                              step (Windows ShakeButton_Click ->
++#                              SendUserquake has none either)
++#
++# Usage: tests/round26_regress.sh [build_dir]   (default: /tmp/r26build)
++set -u
++cd "$(dirname "$0")/.."
++ROOT=$PWD
++
++FAIL=0
++ok()   { echo "  PASS: $1"; }
++bad()  { echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
++
++SSL_LIBS=$(pkg-config --libs openssl 2>/dev/null || echo "-lssl -lcrypto")
++. "$ROOT/tests/gtk_root_env.sh"
++GTK_LIBS=$(pkg-config --libs gtk+-3.0 2>/dev/null)
++SAN="-fsanitize=address,undefined -fno-omit-frame-pointer"
++BD=${1:-/tmp/r26build}
++mkdir -p "$BD"
++
++echo "== unit_round26_client (551 summary gate, ASan+UBSan) =="
++cc -O1 -g $SAN -std=gnu11 -D_GNU_SOURCE -I"$ROOT" \
++   "$ROOT/tests/unit_round26_client.c" "$ROOT/epsp_verify.c" \
++   "$ROOT/epsp_util.c" \
++   -lpthread -lm $SSL_LIBS -o "$BD/unit26c" 2>"$BD/unit26c.cc" \
++    || { cat "$BD/unit26c.cc"; bad "unit_round26_client build"; }
++if [ -x "$BD/unit26c" ]; then
++    ASAN_OPTIONS=detect_leaks=1 "$BD/unit26c" >"$BD/unit26c.log" 2>&1
++    RC=$?
++    [ $RC -eq 0 ] && ok "round-26 client units (R26-A/B) — ASan+UBSan clean" \
++                  || { cat "$BD/unit26c.log"; bad "round-26 client units"; }
++    grep -q "3-field truncated summary rejected" "$BD/unit26c.log" && \
++        ok "BUG-131-02 truncated-summary case executed" || \
++        bad "BUG-131-02 truncated-summary case missing"
++    grep -q "12-field summary rejected" "$BD/unit26c.log" && \
++        ok "BUG-131-02 field-count case executed" || \
++        bad "BUG-131-02 field-count case missing"
++fi
++
++echo "== unit_round26_gui (post-send dialog, ASan+UBSan) =="
++cc -O1 -g $SAN -std=gnu11 -D_GNU_SOURCE -I"$ROOT" \
++   $(pkg-config --cflags gtk+-3.0 2>/dev/null) \
++   "$ROOT/tests/unit_round26_gui.c" \
++   "$ROOT/epsp_util.c" "$ROOT/epsp_verify.c" \
++   $GTK_LIBS -lpthread -lm $SSL_LIBS -ldl -o "$BD/unit26g" 2>"$BD/unit26g.cc" \
++    || { cat "$BD/unit26g.cc"; bad "unit_round26_gui build"; }
++if [ -x "$BD/unit26g" ]; then
++    XV=""
++    if command -v Xvfb >/dev/null 2>&1; then
++        Xvfb :78 -screen 0 1024x768x24 >/dev/null 2>&1 &
++        XV=$!
++        sleep 1.5
++        export DISPLAY=:78
++    fi
++    ASAN_OPTIONS=detect_leaks=0 "$BD/unit26g" >"$BD/unit26g.log" 2>&1
++    RC=$?
++    [ $RC -eq 0 ] && ok "round-26 GUI unit (R26-C) — ASan+UBSan clean" \
++                  || { cat "$BD/unit26g.log"; bad "round-26 GUI unit"; }
++    grep -q "modal 「地震感知情報を発信しました。」 dialog was shown" \
++        "$BD/unit26g.log" && \
++        ok "BUG-131-01 post-send dialog executed" || \
++        bad "BUG-131-01 post-send dialog missing"
++    if [ -s /tmp/r26_dialog.png ]; then
++        cp /tmp/r26_dialog.png "$ROOT/screenshots/post_send_dialog_132.png"
++        ok "BUG-131-01 dialog screenshot captured (screenshots/post_send_dialog_132.png)"
++    else
++        bad "BUG-131-01 dialog screenshot missing"
++    fi
++    [ -n "$XV" ] && kill "$XV" 2>/dev/null
++fi
++
++echo "== S1: 551 gate sits before allocation/emit in on_earthquake =="
++awk '/^static void on_earthquake\(client_t \*cs,/{infn=1}
++     infn && /quake_summary_valid\(f, nf\)/{gate=NR}
++     infn && /char \*occurred/{alloc=NR}
++     infn && /emit_jsonf\(cs,/{emit=NR}
++     infn && /^}/{if(gate && alloc && emit && gate<alloc && gate<emit) found=1; infn=0}
++     END{exit found?0:1}' "$ROOT/epsp_client.c" \
++    && ok "on_earthquake: gate < first allocation < emit_jsonf" \
++    || bad "on_earthquake gate is missing or after allocation/emit"
++
++echo "== S2: Windows post-send message after a successful write =="
++awk '/^static void on_yureta\(GtkButton/{infn=1}
++     infn && /gtk_message_dialog_new/{dlg=NR}
++     infn && /地震感知情報を発信しました。/{msg=NR}
++     infn && /gtk_dialog_run/{run=NR}
++     infn && /^}/{if(dlg && msg && run) found=1; infn=0}
++     END{exit found?0:1}' "$ROOT/epsp_gui.c" \
++    && ok "on_yureta: modal 「地震感知情報を発信しました。」 after the send" \
++    || bad "on_yureta: Windows post-send message missing"
++
++echo "== S3: no pre-send confirmation in on_yureta =="
++awk '/^static void on_yureta\(GtkButton/{infn=1}
++     infn && /write\(st\.cli_uq_fd/{w=NR}
++     infn && /本当に|Are you sure|確認しますか|よろしいですか/{if(w==0) pre=1}
++     infn && /^}/{infn=0}
++     END{exit pre?1:0}' "$ROOT/epsp_gui.c" \
++    && ok "on_yureta: no confirmation step before write (Windows parity)" \
++    || bad "on_yureta: a pre-send confirmation was added (diverges from Windows)"
++
++# ---- gate wiring reminder -------------------------------------------------
++if [ $FAIL -ne 0 ]; then
++    echo "ROUND-26 REGRESSION: $FAIL FAILURE(S)"
++    exit 1
++fi
++echo "ROUND-26 REGRESSION: ALL PASSED"
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/tests/run_tests.sh r26new/P2PQuake-C-GTK3/tests/run_tests.sh
+--- r26apply/P2PQuake-C-GTK3/tests/run_tests.sh	2026-12-04 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/tests/run_tests.sh	2026-12-04 00:00:00.000000000 +0000
+@@ -657,6 +657,21 @@
+     fi
+ fi
+ 
++# Round-26 (v1.3.2): the v1.3.1 persona report (255-year-old user).
++# BUG-131-01 — the Felt-it! send shows the Windows post-send message
++# 「地震感知情報を発信しました。」 (Program.cs Window_OnUserquake) with no
++# pre-send confirmation (MainWindow.xaml.cs ShakeButton_Click).  BUG-131-02
++# — a 551 summary that is not exactly 11 fields with numeric tsunami/kind
++# never becomes a history row (PeerManager.RaiseEarthquakeEvent).
++if [ -f tests/round26_regress.sh ]; then
++    if bash tests/round26_regress.sh > /tmp/round26.log 2>&1; then
++        ok "round-26 v1.3.1 persona fixes: post-send feedback, 551 summary gate"
++    else
++        cat /tmp/round26.log
++        bad "round-26 v1.3.1 persona fixes: post-send feedback, 551 summary gate"
++    fi
++fi
++
+ # Round-12 (audit 2026-12-04 F-01): launcher architecture gate
+ if [ -f tests/round12_regress.sh ]; then
+     if sh tests/round12_regress.sh > /tmp/round12.log 2>&1; then
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/tests/unit_round19_gui.c r26new/P2PQuake-C-GTK3/tests/unit_round19_gui.c
+--- r26apply/P2PQuake-C-GTK3/tests/unit_round19_gui.c	2026-12-04 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/tests/unit_round19_gui.c	2026-12-04 00:00:00.000000000 +0000
+@@ -30,6 +30,22 @@
+     else { printf("  FAIL: %s\n", name); g_fail++; }              \
+ } while (0)
+ 
++/* v1.3.2 BUG-131-01: a READY send now shows the Windows post-send
++ * modal message (「地震感知情報を発信しました。」).  Answer it from a
++ * timer so this pipe-level test can still assert the write.          */
++static gboolean dismiss_any_dialog(gpointer data)
++{
++    (void)data;
++    GList *tops = gtk_window_list_toplevels();
++    for (GList *l = tops; l; l = l->next)
++        if (GTK_IS_MESSAGE_DIALOG(l->data)) {
++            gtk_dialog_response(GTK_DIALOG(l->data), GTK_RESPONSE_OK);
++            break;
++        }
++    g_list_free(tops);
++    return G_SOURCE_REMOVE;
++}
++
+ /* voice/notify stubs (epsp_voice.c is not linked — pattern of
+  * unit_round10_gui.c / unit_round17_gui.c) */
+ void voice_init(void) {}
+@@ -174,6 +190,7 @@
+         /* ready: exactly the "\n" trigger */
+         set_state(true, true, true, 10);
+         pipe_drain();
++        g_timeout_add(300, dismiss_any_dialog, NULL);
+         on_yureta(NULL, NULL);
+         pipe_drain();
+         CHECK(g_pipelen == 1 && g_pipebuf[0] == '\n',
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/tests/unit_round26_client.c r26new/P2PQuake-C-GTK3/tests/unit_round26_client.c
+--- r26apply/P2PQuake-C-GTK3/tests/unit_round26_client.c	1970-01-01 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/tests/unit_round26_client.c	2026-12-04 00:00:00.000000000 +0000
+@@ -0,0 +1,100 @@
++/*
++ * unit_round26_client.c — round-26 (v1.3.2) client units for the
++ * v1.3.1 persona report (BUGREPORT-1.3.1-persona-255yo.md, commit
++ * 295511e "v131 test"), item P-07.
++ *
++ *   R26-A  BUG-131-02: the 551 summary gate.  Windows
++ *          PeerManager.RaiseEarthquakeEvent raises an event only when
++ *          the summary has EXACTLY 11 comma-separated fields and
++ *          fields 2 (tsunami) / 3 (kind) are numeric int.Parse
++ *          targets.  A truncated/garbage summary used to become a
++ *          history row here ("12時34分頃 ? ? M?" / mojibake).  The new
++ *          quake_summary_valid() is the gate on_earthquake() applies
++ *          before any allocation or emit.
++ *
++ * Includes epsp_client.c with main renamed.  Run via
++ * tests/round26_regress.sh (ASan+UBSan).
++ */
++#define main epsp_client_main
++#include "../epsp_client.c"
++#undef main
++
++#include <stdio.h>
++#include <string.h>
++
++static int g_fail;
++#define CHECK(cond, ...) do {                                          \
++    if (cond) { printf("  PASS: " __VA_ARGS__); printf("\n"); }        \
++    else { printf("  FAIL: " __VA_ARGS__); printf("\n"); g_fail++; }   \
++} while (0)
++
++/* build a slice array from a literal CSV the way on_earthquake does */
++static int fields(const char *csv, slice_t out[12])
++{
++    memset(out, 0, sizeof(slice_t) * 12);
++    return split_bytes((const uint8_t *)csv, strlen(csv), ',', out, 12);
++}
++
++int main(void)
++{
++    slice_t f[12];
++
++    printf("R26-A BUG-131-02: 551 summary gate (11 fields + numeric 2/3)\n");
++
++    /* the official layout — occurred, scale, tsunami, kind, epicenter,
++     * depth, magnitude, correction, lat, lon, issuer                    */
++    CHECK(quake_summary_valid(f, fields(
++        "12時34分頃,3,0,4,紀伊半島沖,ごく浅く,3.2,0,N34.0,E136.0,大阪管区気象台", f)),
++        "official 11-field summary accepted");
++
++    CHECK(quake_summary_valid(f, fields(
++        "3日17時40分,7,1,4,能登半島沖,10km,7.6,0,N37.5,E137.2,気象庁", f)),
++        "tsunami=1 + kind=4 accepted");
++
++    CHECK(quake_summary_valid(f, fields(
++        "12時34分頃,4,0,1,,,,0,,,気象庁", f)),
++        "震度速報 with empty epicenter/mag still has 11 fields -> accepted");
++
++    CHECK(!quake_summary_valid(f, fields("12時34分頃,3,0", f)),
++        "3-field truncated summary rejected (was a '?' row)");
++
++    CHECK(!quake_summary_valid(f, fields("", f)),
++        "empty body rejected (was a '?' row)");
++
++    CHECK(!quake_summary_valid(f, fields(
++        "12時34分頃,3,0,4,A,B,3.2,0,N1,E1,X,extra", f)),
++        "12-field summary rejected (Windows abstracts.Length != 11)");
++
++    CHECK(!quake_summary_valid(f, fields(
++        "12時34分頃,3,abc,4,A,B,3.2,0,N1,E1,X", f)),
++        "non-numeric tsunami field rejected (int.Parse would throw)");
++
++    CHECK(!quake_summary_valid(f, fields(
++        "12時34分頃,3,0,xyz,A,B,3.2,0,N1,E1,X", f)),
++        "non-numeric kind field rejected (int.Parse would throw)");
++
++    CHECK(!quake_summary_valid(f, fields(
++        "12時34分頃,3,,4,A,B,3.2,0,N1,E1,X", f)),
++        "empty tsunami field rejected");
++
++    CHECK(!quake_summary_valid(f, fields(
++        "12時34分頃,3,0,,A,B,3.2,0,N1,E1,X", f)),
++        "empty kind field rejected");
++
++    printf("R26-B slice_is_digits primitives\n");
++    {
++        slice_t d = { (const uint8_t *)"012", 3 };
++        slice_t e = { (const uint8_t *)"", 0 };
++        slice_t m = { (const uint8_t *)"1x", 2 };
++        CHECK(slice_is_digits(d), "digits only -> true");
++        CHECK(!slice_is_digits(e), "empty -> false");
++        CHECK(!slice_is_digits(m), "mixed -> false");
++    }
++
++    if (g_fail) {
++        printf("round-26 client units: %d FAILURE(S)\n", g_fail);
++        return 1;
++    }
++    printf("round-26 client units: all checks passed\n");
++    return 0;
++}
+diff -ruN -x '*.o' -x '*.zip' -x '*.pdf' -x epsp_gui -x epsp_client -x epsp_cli -x gui.ini -x '*.log' -x screenshots r26apply/P2PQuake-C-GTK3/tests/unit_round26_gui.c r26new/P2PQuake-C-GTK3/tests/unit_round26_gui.c
+--- r26apply/P2PQuake-C-GTK3/tests/unit_round26_gui.c	1970-01-01 00:00:00.000000000 +0000
++++ r26new/P2PQuake-C-GTK3/tests/unit_round26_gui.c	2026-12-04 00:00:00.000000000 +0000
+@@ -0,0 +1,122 @@
++/*
++ * unit_round26_gui.c — round-26 (v1.3.2) GUI unit for the v1.3.1
++ * persona report item P-03 (BUG-131-01).
++ *
++ *   R26-C  BUG-131-01: after a successful Felt-it! send the handler
++ *          shows the Windows post-send modal message
++ *          「地震感知情報を発信しました。」 (Program.cs
++ *          Window_OnUserquake).  The report is written to the client
++ *          pipe exactly as before, and the dialog is dismissed by the
++ *          harness so the test can assert both facts.
++ *
++ * Includes epsp_gui.c with main renamed.  Voice/notify stubs
++ * identical to unit_round25_gui.c.
++ */
++#define main gui_main
++#include "../epsp_gui.c"
++#undef main
++
++#include <assert.h>
++#include <string.h>
++#include <stdio.h>
++#include <unistd.h>
++
++/* ---- epsp_voice.c / libnotify stubs --------------------------------- */
++void voice_init(void) {}
++void voice_chime_quake(const char *k, const char *s) { (void)k; (void)s; }
++void voice_chime_userquake(void) {}
++void voice_chime_tsunami(void) {}
++void voice_chime_eew(bool t) { (void)t; }
++void voice_speak_english(const char *t) { (void)t; }
++bool voice_available(void) { return true; }
++const char *voice_engine_name(void) { return "stub"; }
++void notify_send(const char *s, const char *b) { (void)s; (void)b; }
++bool notify_available(void) { return false; }
++void voice_guidance_eew(int h, const int *c, int n, bool a, bool b,
++                        bool c2, bool d)
++{ (void)h; (void)c; (void)n; (void)a; (void)b; (void)c2; (void)d; }
++
++static int g_fail;
++#define CHECK(cond, name) do {                                   \
++    if (cond) printf("  OK   %s\n", name);                       \
++    else { printf("  FAIL %s\n", name); g_fail++; }              \
++} while (0)
++
++static bool g_dialog_seen;
++
++/* runs inside gtk_dialog_run()'s nested loop: find the message dialog
++ * the handler created, remember it, answer OK so the loop ends       */
++static gboolean dismiss_dialog(gpointer data)
++{
++    (void)data;
++    GList *tops = gtk_window_list_toplevels();
++    for (GList *l = tops; l; l = l->next) {
++        if (GTK_IS_MESSAGE_DIALOG(l->data)) {
++            g_dialog_seen = true;
++            /* visual evidence for TEST-REPORT-1.3.2 (Xvfb only) */
++            GdkWindow *w = gtk_widget_get_window(GTK_WIDGET(l->data));
++            if (w) {
++                GdkPixbuf *pb = gdk_pixbuf_get_from_window(
++                    w, 0, 0, gdk_window_get_width(w),
++                    gdk_window_get_height(w));
++                if (pb) {
++                    gdk_pixbuf_save(pb, "/tmp/r26_dialog.png", "png",
++                                    NULL, NULL);
++                    g_object_unref(pb);
++                }
++            }
++            gtk_dialog_response(GTK_DIALOG(l->data), GTK_RESPONSE_OK);
++            break;
++        }
++    }
++    g_list_free(tops);
++    return G_SOURCE_REMOVE;
++}
++
++int main(void)
++{
++    g_lang = LANG_JA;
++    memset(&st, 0, sizeof st);
++
++    if (!gtk_init_check(NULL, NULL)) {
++        printf("SKIP: no display — run under Xvfb (the shell wrapper "
++               "starts one)\n");
++        return 0;
++    }
++
++    build_ui();
++    apply_language();
++
++    printf("R26-C BUG-131-01: Windows post-send feedback\n");
++    {
++        int pfd[2];
++        CHECK(pipe(pfd) == 0, "client pipe created");
++
++        /* the exact uq_report_ready() preconditions */
++        st.want_run = true;
++        st.cli_running = true;
++        st.cli_uq_fd = pfd[1];
++        st.connected = true;
++        st.have_key = true;
++        st.area = 10;                 /* 010 Hokkaido Ishikar */
++        g_dialog_seen = false;
++
++        g_timeout_add(400, dismiss_dialog, NULL);
++        on_yureta(NULL, NULL);
++
++        char buf[8];
++        ssize_t n = read(pfd[0], buf, sizeof buf);
++        CHECK(n == 1 && buf[0] == '\n',
++              "report byte written to the client pipe");
++        CHECK(g_dialog_seen,
++              "modal 「地震感知情報を発信しました。」 dialog was shown");
++        CHECK(st.nuqs == 1 && st.uqs[0].code == 10,
++              "own report joined the 40 s map window");
++
++        close(pfd[0]); close(pfd[1]);
++        st.cli_uq_fd = -1;
++    }
++
++    printf("\n%s\n", g_fail ? "SOME CHECKS FAILED" : "all OK");
++    return g_fail ? 1 : 0;
++}
